@@ -28,7 +28,8 @@ def handleDupTop(self):
 
             # Look ahead to confirm match pattern immediately
             if not self.currentMatch and self.lookAheadForMatchPattern():
-                self.currentMatch = ASTMatch(self.potentialMatchSubject)
+                self.matchSubject = self.potentialMatchSubject
+                self.currentMatch = ASTMatch(self.matchSubject)
                 self.currentMatch.line = self.code.Current.LineNo
                 self.matchParentBlock = self.curBlock
                 self.inMatchPattern = True  # Start tracking pattern operations
@@ -44,7 +45,8 @@ def handleDupTop(self):
         if (not self.currentMatch and self.potentialMatchSubject
                 and self.object.Reader.versionCompare(3, 10) >= 0):
             # First time - create match (fallback if look-ahead didn't work)
-            self.currentMatch = ASTMatch(self.potentialMatchSubject)
+            self.matchSubject = self.potentialMatchSubject
+            self.currentMatch = ASTMatch(self.matchSubject)
             self.currentMatch.line = self.code.Current.LineNo
             self.matchParentBlock = self.curBlock
             self.inMatchPattern = True

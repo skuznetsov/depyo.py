@@ -75,6 +75,13 @@ def handleUnaryPositive(self):
 
 def handleToBool(self):
     # Python 3.13+ TO_BOOL: normalize truthiness. Preserve stack value.
+    # The preceding LOAD+COPY 1 here is the boolean-shortcut idiom for
+    # `if not X` / `while X`, not a match-case subject. Clear the
+    # potential-match candidate so a later COMPARE_OP (e.g. `e.code == 409`
+    # inside an except handler) doesn't get retroactively wrapped in a
+    # synthetic `match X:` rooted on this stale subject.
+    self.potentialMatchSubject = None
+    self.matchCandidateStart = -1
     arg = self.dataStack.pop()
     self.dataStack.append(arg)
 

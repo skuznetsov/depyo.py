@@ -251,11 +251,30 @@ def reconstructPattern(patternOps):
             }
         ))
 
-    # Literal OR pattern: multiple COMPARE_OP checks in a row
+    # Literal OR pattern: multiple COMPARE_OP checks in a row.
+    # Pattern compares share the same `left` (the matched subject). Anything
+    # with a different left is a guard expression that bled into patternOps.
     allCompareOps = [op for op in ops if op.get('type') == 'COMPARE']
-    if not hasMatchSeq and len(allCompareOps) > 1:
+
+    def _sameLeft(a, b):
+        if a is b:
+            return True
+        if a is None or b is None:
+            return False
+        try:
+            af = str(a.codeFragment())
+            bf = str(b.codeFragment())
+        except Exception:
+            return False
+        return bool(af) and af == bf
+
+    patternCompareOps = allCompareOps
+    if len(allCompareOps) > 1:
+        subjectLeft = allCompareOps[0].get('left')
+        patternCompareOps = [op for op in allCompareOps if _sameLeft(op.get('left'), subjectLeft)]
+    if not hasMatchSeq and len(patternCompareOps) > 1:
         orPatterns = []
-        for cmp in allCompareOps:
+        for cmp in patternCompareOps:
             markConsumed(cmp)
             right = cmp.get('right')
             if isinstance(right, ASTObject):
@@ -367,6 +386,19 @@ def hasUpcomingMatchCase(self):
     nextNextIsMatch = nextNextOpCodeId == self.OpCodes.MATCH_SEQUENCE
     if nextIsPop and (nextNextIsCopy or nextNextIsMatch):
         return True
+
+    # `case _ as name:` final clause — CPython emits a bare STORE for the
+    # binding right after the previous case's RETURN. No LOAD precedes it
+    # (the stored value is the matched subject preserved on the stack).
+    if (self.currentMatch and self.matchSubject and
+            (nextOpCodeId == self.OpCodes.STORE_FAST_A or
+             nextOpCodeId == self.OpCodes.STORE_NAME_A)):
+        prevId = self.code.Current.OpCodeID
+        isAfterReturn = (prevId == self.OpCodes.RETURN_VALUE or
+                         prevId == self.OpCodes.RETURN_VALUE_A or
+                         prevId == self.OpCodes.RETURN_CONST_A)
+        if isAfterReturn:
+            return True
 
     # NOP followed by code (no COMPARE_OP) = default case (case _:)
     # This pattern appears in 3.10/3.11 after the last literal case
@@ -633,6 +665,12 @@ def handleFormatWithSpec(self):
         return
 
     self.dataStack.append(target)
+
+
+def handlePopIter(self):
+    # CPython 3.13+: POP_ITER replaces the post-loop POP_TOP that discards an
+    # exhausted iterator. Semantically identical to POP_TOP for our purposes.
+    return handlePopTop(self)
 
 
 def handlePopTop(self):

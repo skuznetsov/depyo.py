@@ -21,6 +21,8 @@ from depyo.ast_node import (
     ASTNamedExpr,
     ASTFunction,
     ASTCondBlock,
+    ASTPattern,
+    ASTCase,
 )
 from depyo.handlers._util import debug_log, debug_error
 
@@ -187,6 +189,20 @@ def handleLoadGlobalA(self):
     self.dataStack.append(node)
 
 
+def handleLoadFromDictOrGlobalsA(self):
+    # Python 3.12+: pops the class-body locals dict pushed by LOAD_LOCALS,
+    # looks up co_names[A] there, falling back to globals. For source
+    # reconstruction we render it as a bare name reference.
+    if isinstance(self.dataStack.top(), ASTLocals):
+        self.dataStack.pop()
+    varName = self.code.Current.Name or ""
+    if not len(varName):
+        return
+    node = ASTName(varName)
+    node.line = self.code.Current.LineNo
+    self.dataStack.append(node)
+
+
 def handleLoadFromDictOrDerefA(self):
     # Python 3.12+: LOAD_FROM_DICT_OR_DEREF consumes the locals dict from TOS
     # (pushed by the preceding LOAD_LOCALS) and resolves the name against it,
@@ -254,9 +270,15 @@ def handleLoadSpecialA(self):
         obj = ASTName("##MISSING##")
 
     # For __exit__ (oparg 1): save the context manager expression for with-block
-    # This is called BEFORE __enter__ in 3.14 bytecode pattern
+    # This is called BEFORE __enter__ in 3.14 bytecode pattern.
+    # The 3.14 with-prologue uses LOAD_FAST(ctx); COPY 1; LOAD_SPECIAL 1, which
+    # looks like the LOAD+COPY 1 match-subject idiom — clear the candidate so
+    # a later COMPARE_OP inside the with-body doesn't get wrapped in a
+    # synthetic `match ctx:` rooted on the context manager.
     if oparg == 1:
         self._py314WithContextMgr = obj
+        self.potentialMatchSubject = None
+        self.matchCandidateStart = -1
 
     # For __enter__ (oparg 0): create with-block using saved context manager
     if oparg == 0:
@@ -463,6 +485,27 @@ def processStore(self, nameOverride=_UNDEFINED):
             self.unpack = 0
             self.starPos = -1
             # Fall through to normal store handling now that case body started
+
+    # `case _ as name:` final clause: no preceding pattern ops, no LOAD
+    # before the STORE, and we're inside a match. CPython emits a bare STORE
+    # to bind the subject still living on the stack.
+    if (self.currentMatch and not self.currentCase and not self.inMatchPattern
+            and len(getattr(self, 'patternOps', None) or []) == 0):
+        prev = self.code.Prev
+        prevId = prev.OpCodeID if prev is not None else None
+        isAfterReturn = (prevId == self.OpCodes.RETURN_VALUE
+                         or prevId == self.OpCodes.RETURN_VALUE_A
+                         or prevId == self.OpCodes.RETURN_CONST_A)
+        if isAfterReturn:
+            wildcard = ASTPattern(ASTPattern.PatternType["Wildcard"], '_')
+            asPattern = ASTPattern(ASTPattern.PatternType["As"], {
+                'pattern': wildcard,
+                'name': currentName,
+            })
+            self.currentCase = ASTCase(asPattern, None, None)
+            self.currentCase.line = self.code.Current.LineNo
+            self.caseBodyStartIndex = len(self.curBlock.nodes) if self.curBlock is not None else 0
+            return
 
     if currentName and (currentName == 'b' or currentName == 'i'):
         debug_log(f"[processStore] varName={currentName}, curBlock={self.curBlock.type_str}, inited={self.curBlock.inited}, unpack={self.unpack}")
