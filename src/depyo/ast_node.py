@@ -275,16 +275,21 @@ class ASTNodeList(ASTNode):
         if self.emptyBlock():
             result.add("pass")
         else:
+            # Defensive: a handler may have appended an undefined slot (e.g.
+            # a stack-pop that returned None on a malformed pyc). Without this,
+            # the sibling-link loop crashes on `None.prevSibling` and aborts
+            # rendering of the whole code object.
+            list_ = [n for n in self.list if n]
             prevNode = None
 
-            for node in self.list:
+            for node in list_:
                 if prevNode:
                     prevNode.nextSibling = node
                 node.prevSibling = prevNode
                 prevNode = node
             prevNode = None
 
-            for node in self.list:
+            for node in list_:
                 if node.skip:
                     continue
                 # Drop implicit module-level "return None"
@@ -2483,6 +2488,22 @@ class ASTBlock(ASTNode):
         return self.__str__()
 
 
+def _isTernaryExprNode(node):
+    # Predicate: can this node legally appear as one branch of a ternary
+    # `x if c else y`? Block-shaped nodes render multi-line and an
+    # ASTKeyword (pass/break/continue) is a statement, not an expression —
+    # appending " if c else y" to either is invalid Python.
+    if node is None:
+        return False
+    if isinstance(node, ASTBlock):
+        return False
+    if isinstance(node, ASTKeyword):
+        return False
+    if isinstance(node, ASTReturn):
+        return False
+    return True
+
+
 class ASTCondBlock(ASTBlock):
     InitCondition = {
         "Uninited": 0,
@@ -2513,7 +2534,21 @@ class ASTCondBlock(ASTBlock):
 
     def codeFragment(self):
         result = PycResult("", True)
+        # Cycle guard: if a control-flow handler accidentally nests a block
+        # inside its own descendants, the recursive render would blow the
+        # Python recursion limit and abort the enclosing code object. Detect
+        # re-entry on the same instance, emit a sentinel, and let the rest of
+        # the file render.
+        if getattr(self, "_rendering", False):
+            result.add("###CYCLE###")
+            return result
+        self._rendering = True
+        try:
+            return self._codeFragmentImpl(result)
+        finally:
+            self._rendering = False
 
+    def _codeFragmentImpl(self, result):
         # This is the assert case
         if (self.blockType == ASTBlock.BlockType["If"] and self.negative and self.condition
                 and len(self.nodes) == 1 and isinstance(self.nodes[0], ASTRaise)):
@@ -2533,9 +2568,11 @@ class ASTCondBlock(ASTBlock):
         if (isinstance(self.prevSibling, ASTStore) and
                 self.blockType == ASTBlock.BlockType["If"] and
                 len(self.nodes) == 1 and
+                _isTernaryExprNode(self.nodes[0]) and
                 isinstance(ns, ASTCondBlock) and
                 next_type == ASTBlock.BlockType["Else"] and
                 next_nodes is not None and len(next_nodes) == 1 and
+                _isTernaryExprNode(ns.nodes[0]) and
                 self.condition.line >= 0 and
                 self.condition.line == self.nodes[0].line and
                 self.condition.line == ns.nodes[0].line):
@@ -2550,6 +2587,7 @@ class ASTCondBlock(ASTBlock):
         elif (self.prevSibling is None and
               self.blockType == ASTBlock.BlockType["If"] and
               len(self.nodes) == 1 and
+              _isTernaryExprNode(self.nodes[0]) and
               isinstance(ns, ASTReturn) and
               self.condition.line == self.nodes[0].line and
               self.condition.line == next_value_line):
