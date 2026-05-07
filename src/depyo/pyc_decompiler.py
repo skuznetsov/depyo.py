@@ -2384,6 +2384,48 @@ class PycDecompiler:
                     del nodes[i:i + 2]
                 i -= 1
 
+        # CPython 3.6+ `except Foo as X:` lowers to a try/finally cleanup
+        # wrapper around the handler body. The reconstruction sometimes
+        # emits the handler ASTCondBlock twice when the inner cleanup's
+        # END_FINALLY is misread as a second handler match. Collapse
+        # consecutive identical Except blocks since real Python source
+        # can't legally have them.
+        def dedupeConsecutiveExcepts(nodes):
+            def renderedKey(n):
+                try:
+                    cf = n.codeFragment()
+                    if isinstance(cf, str):
+                        return cf
+                    return str(cf) if cf is not None else None
+                except Exception:
+                    return None
+            def isExcept(n):
+                return (isinstance(n, AST.ASTCondBlock)
+                        and n.blockType == AST.ASTBlock.BlockType.Except)
+            # Walk runs of contiguous Except siblings and drop duplicates
+            # (handles both adjacent and non-adjacent duplicates within
+            # the same handler chain — e.g. `except A / except: / except A`).
+            i = 0
+            while i < len(nodes):
+                if not isExcept(nodes[i]):
+                    i += 1
+                    continue
+                j = i
+                while j < len(nodes) and isExcept(nodes[j]):
+                    j += 1
+                seen = set()
+                k = i
+                while k < j:
+                    key = renderedKey(nodes[k])
+                    if key and key in seen:
+                        del nodes[k]
+                        j -= 1
+                        continue
+                    if key:
+                        seen.add(key)
+                    k += 1
+                i = j
+
         visited = set()
 
         def visit(n):
@@ -2409,6 +2451,10 @@ class PycDecompiler:
                 # Only unwrap inside Except bodies
                 if parentType == AST.ASTBlock.BlockType.Except:
                     unwrapTryFinallyPassContainer(nodes)
+                # Dedupe at every level (Container, Try, NodeList) since
+                # the duplicate Except siblings can land in any of these
+                # depending on how SETUP_FINALLY/END_FINALLY interleave.
+                dedupeConsecutiveExcepts(nodes)
 
         visit(root)
 
