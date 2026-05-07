@@ -981,6 +981,22 @@ class PycDecompiler:
                     if withBlock.end <= 0 or self.code.Current.Offset < withBlock.end:
                         break  # This WITH block hasn't reached its end yet
 
+                    # Close any blocks ABOVE this WITH whose end is also reached.
+                    # 3.14 with-bodies that contain an if/else commonly have the
+                    # else's end coincide with the with's end (both target the
+                    # post-with cleanup offset). If we close the WITH while an
+                    # Else is still open above it, the else body gets reparented
+                    # to the WITH's parent — producing a stray `else:` dedented
+                    # out of the with-block in the rendered source.
+                    while len(self.blocks) - 1 > withIdx:
+                        above = _top(self.blocks)
+                        if above.end <= 0 or self.code.Current.Offset < above.end:
+                            break
+                        self.blocks.pop()
+                        newTop = _top(self.blocks)
+                        if newTop is not None:
+                            newTop.append(above)
+
                     # Close this WITH block
                     del self.blocks[withIdx]
                     parentBlock = self.blocks[withIdx - 1] if withIdx - 1 < len(self.blocks) else _top(self.blocks)
