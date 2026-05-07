@@ -46,6 +46,7 @@ TypeSmallTuple = ')'
 TypeShortAscii = 'z'
 TypeShortAsciiInterned = 'Z'
 TypeObjectReference = 'r'
+TypeSlice = ':'  # CPython 3.14+: marshal'd slice constant (start, stop, step)
 
 KnownTypes = set([
     TypeNull, TypeNone, TypeFalse, TypeTrue, TypeStopiter, TypeEllipsis,
@@ -53,7 +54,7 @@ KnownTypes = set([
     TypeLong, TypeString, TypeInterned, TypeStringRef, TypeTuple, TypeList,
     TypeDict, TypeCode, TypeCode2, TypeUnicode, TypeUnknown, TypeSet, TypeFrozenset,
     TypeAscii, TypeAsciiInterned, TypeSmallTuple, TypeShortAscii, TypeShortAsciiInterned,
-    TypeObjectReference,
+    TypeObjectReference, TypeSlice,
 ])
 
 
@@ -606,6 +607,12 @@ class PycReader:
                     frozenSet.append(self.ReadObject())
                 obj.ClassName = "Py_FrozenSet"
                 obj.Value = frozenSet
+            elif objectType == TypeSlice:
+                sliceStart = self.ReadObject()
+                sliceStop = self.ReadObject()
+                sliceStep = self.ReadObject()
+                obj.ClassName = "Py_Slice"
+                obj.Value = {"start": sliceStart, "stop": sliceStop, "step": sliceStep}
             elif objectType in (TypeCode, TypeCode2):
                 codeObj = self.ReadCodeObject()
                 # Copy own attributes onto obj and switch its class to PythonCodeObject.

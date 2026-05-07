@@ -1,10 +1,18 @@
 """Translated from lib/handlers/binary_ops.js"""
 from __future__ import annotations
 
-from depyo.ast_node import ASTBinary
+from depyo.ast_node import ASTBinary, ASTSubscr
 
 
 def handleBinaryOpA(self):
+    # Python 3.14 fused BINARY_SUBSCR into BINARY_OP arg=26 (NB_SUBSCR).
+    if self.code.Current.Argument == 26:
+        subscr = self.dataStack.pop()
+        src = self.dataStack.pop()
+        node = ASTSubscr(src, subscr)
+        node.line = self.code.Current.LineNo
+        self.dataStack.append(node)
+        return
     rVal = self.dataStack.pop()
     lVal = self.dataStack.pop()
     op = ASTBinary.from_binary_op(self.code.Current.Argument)

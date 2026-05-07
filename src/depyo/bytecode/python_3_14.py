@@ -5,7 +5,7 @@ OPCODES: dict[int, dict] = {
     0: {"id": "CACHE", "name": "CACHE", "flags": {}},
     1: {"id": "BINARY_SLICE", "name": "BINARY_SLICE", "flags": {}},
     2: {"id": "BUILD_TEMPLATE", "name": "BUILD_TEMPLATE", "flags": {}},
-    4: {"id": "CALL_FUNCTION_EX", "name": "CALL_FUNCTION_EX", "flags": {}},
+    4: {"id": "CALL_FUNCTION_EX_A", "name": "CALL_FUNCTION_EX", "flags": {"HasArgument": True}},
     5: {"id": "CHECK_EG_MATCH", "name": "CHECK_EG_MATCH", "flags": {}},
     6: {"id": "CHECK_EXC_MATCH", "name": "CHECK_EXC_MATCH", "flags": {}},
     7: {"id": "CLEANUP_THROW", "name": "CLEANUP_THROW", "flags": {}},

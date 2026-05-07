@@ -262,6 +262,12 @@ class PythonObject:
                 return str(v)
             return f"{_fmt(self.Value[0])}+{_fmt(self.Value[1])}j"
 
+        if cn == "Py_Slice":
+            def _part(v):
+                return v.toReprString() if isinstance(v, PythonObject) else str(v)
+            value = self.Value or {}
+            return f"slice({_part(value.get('start'))}, {_part(value.get('stop'))}, {_part(value.get('step'))})"
+
         # default
         if self.ClassName in ("Py_String",):
             return self.Value.decode("ascii", errors="replace") if isinstance(self.Value, (bytes, bytearray)) else str(self.Value)
