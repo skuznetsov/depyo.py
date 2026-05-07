@@ -524,7 +524,15 @@ class ASTObject(ASTNode):
 
         if getattr(self.object, "ClassName", None) in ("Py_String", "Py_Unicode"):
             raw = self.object.Value
-            if raw is None or len(raw) == 0:
+            # Defensive: a Py_String slot is supposed to hold str/bytes, but
+            # malformed marshal data has been observed to leak an ASTObject
+            # (or other non-stringish payload) here. `len()` on those throws
+            # `object of type 'X' has no len()` and tanks the whole render.
+            if raw is None:
+                return '""'
+            if not isinstance(raw, (str, bytes, bytearray)):
+                raw = str(raw)
+            if len(raw) == 0:
                 return '""'
             if isinstance(raw, (bytes, bytearray)):
                 # JS Buffer.toString() defaults to utf-8. Match that so Py2.x

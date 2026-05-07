@@ -484,6 +484,17 @@ def DecompileModule(filenames: list[str]) -> None:
 def main() -> None:
     global g_baseDir, g_pyVersionInfo
 
+    # Decompiled .pyc payloads can contain arbitrary Unicode in string
+    # literals. The default Windows console codec (cp1252) blows up trying
+    # to print such output, masking the real decompile error behind a
+    # 'charmap' codec UnicodeEncodeError. Force UTF-8 on stdout/stderr.
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     parseCLIParams()
 
     if g_cliArgs.pyVersion and not g_cliArgs.marshal:
