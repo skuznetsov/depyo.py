@@ -970,12 +970,37 @@ def handleJumpAbsoluteA(self):
                 self.blocks.append(next_blk)
                 prev = None
             elif prev.blockType == ASTBlock.BlockType.Except:
-                top = self.blocks.top()
-                next_blk = ASTCondBlock(ASTBlock.BlockType.Except, top.start, top.end, None, False)
-                next_blk.init()
+                # After closing one handler we speculatively open a fresh
+                # Except slot in case another handler follows. But if the
+                # chain has no more user-written handlers — only CPython's
+                # synthetic END_FINALLY re-raise terminator before our
+                # jump target — pushing an empty Except here would render
+                # as a phantom `except: pass`.
+                chain_terminated = False
+                target = self.code.Current.JumpTarget
+                nxt_e = self.code.Next
+                cursor_start = nxt_e.Offset if nxt_e is not None else None
+                if target is not None and cursor_start is not None and cursor_start < target:
+                    cursor = cursor_start
+                    for _k in range(32):
+                        if cursor >= target:
+                            break
+                        instr = self.code.PeekInstructionAtOffset(cursor)
+                        if instr is None:
+                            break
+                        if instr.OpCodeID == self.OpCodes.END_FINALLY:
+                            chain_terminated = True
+                            break
+                        cursor = instr.Offset + (getattr(instr, "Size", None) or 1)
+                if chain_terminated:
+                    prev = None
+                else:
+                    top = self.blocks.top()
+                    next_blk = ASTCondBlock(ASTBlock.BlockType.Except, top.start, top.end, None, False)
+                    next_blk.init()
 
-                self.blocks.append(next_blk)
-                prev = None
+                    self.blocks.append(next_blk)
+                    prev = None
             elif prev.blockType == ASTBlock.BlockType.Else:
                 # Special case
                 if self.blocks.top().blockType != ASTBlock.BlockType.Main:
