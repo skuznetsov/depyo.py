@@ -104,6 +104,14 @@ def processListAppend(self):
         node = ASTComprehension(value)
         node.line = self.code.Current.LineNo
         self.dataStack.append(node)
+    elif isinstance(list_node, ASTList):
+        # CPython's "big list" path: when a list literal exceeds the
+        # STACK_USE_GUIDELINE and not every element is a compile-time
+        # constant, the compiler emits BUILD_LIST 0 + N×LIST_APPEND
+        # instead of a single BUILD_LIST N. Mutate the list literal in
+        # place; the list reference must remain on top of the data stack
+        # for the next LIST_APPEND (or the final STORE_*) to find it.
+        list_node.values.append(value)
     else:
         node = ASTSubscr(list_node, value)
         node.line = self.code.Current.LineNo
