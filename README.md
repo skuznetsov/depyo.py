@@ -6,8 +6,8 @@ This is the **Python port** of [depyo.js](https://github.com/skuznetsov/depyo.js
 
 ## Status
 
-- **Fixture parity with JS baseline:** 1183 / 1216 byte-identical (97.3%) across the full fixture suite (Python 1.0–3.15).
-- **Port-only bugs:** 0. The 33 remaining diverging fixtures fail identically on the JS side — they're shared bug-for-bug parity, not port defects.
+- **Fixture parity with JS baseline:** 1236 / 1236 byte-identical (100%) across the full fixture suite (Python 1.0–3.15) as of v1.2.4. Direct stdout-vs-stdout comparison, not just snapshot match.
+- **Port-only bugs:** 0. Both ports also raise on the same 10 fixtures (shared opcode-handler gaps — `extractContextManager`, Py2.7 `WITH` tuple-unpack — tracked, not port defects).
 - **Bytecode coverage:** Python 1.0 through 3.15.
 
 ## Install
@@ -33,7 +33,7 @@ All JS CLI flags are supported (`--asm`, `--debug`, `--raw`, `--dump`, `--stats`
 
 ## Speed
 
-Measured across 1216 `.pyc` fixtures, 10 passes each:
+Measured across 1236 `.pyc` fixtures, 10 passes each:
 
 | Runtime | ms/file | pyc/s | Relative |
 |---|---|---|---|
