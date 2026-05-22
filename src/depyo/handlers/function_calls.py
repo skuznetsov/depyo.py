@@ -76,10 +76,25 @@ def _to_kw_name(v):
 
 
 def handleKwNamesA(self):
+    # CPython 3.11/3.12: KW_NAMES(consti) stores a reference to co_consts[consti],
+    # which is guaranteed to be a tuple of strings. The following PRECALL/CALL pair
+    # pops that many trailing positional slots and rebinds them as kwargs.
+    #
+    # ConstantObject is a PythonObject (Py_Tuple/Py_SmallTuple) — NOT a sequence —
+    # and each element is a PythonObject (Py_Unicode/Py_String). The original code
+    # treated it as a sequence, producing ASTKwNamesMap entries with `None`/garbage
+    # keys and mis-aligning the next CALL into `##ERROR##(func, =val)`.
+    # depyo.js issue #11.
+    constObj = self.code.Current.ConstantObject
+    keyObjs = []
+    if constObj is not None and getattr(constObj, 'ClassName', None) in ('Py_Tuple', 'Py_SmallTuple'):
+        value = getattr(constObj, 'Value', None)
+        if isinstance(value, list):
+            keyObjs = value
+
     astNode = ASTKwNamesMap()
-    keys = self.code.Current.ConstantObject
-    for idx in range(len(keys) - 1, -1, -1):
-        astNode.add(keys[idx], self.dataStack.pop())
+    for idx in range(len(keyObjs) - 1, -1, -1):
+        astNode.add(_to_kw_name(keyObjs[idx]), self.dataStack.pop())
 
     astNode.line = self.code.Current.LineNo
     self.dataStack.append(astNode)
@@ -207,9 +222,15 @@ def handleInstrumentedCallA(self):
         kwparams_map = self.dataStack.top()
         if isinstance(kwparams_map, ASTKwNamesMap):
             self.dataStack.pop()
+            # CPython 3.11/3.12: CALL's oparg is the total positional+keyword count
+            # packed into the low byte (`pparams` here); the high byte (`kwparams`)
+            # is always zero for these versions. Each keyword already had its value
+            # popped by KW_NAMES, so the CALL must pop only (total - kwcount)
+            # positional slots — decrement `pparams`, not `kwparams`.
+            # depyo.js issue #11.
             for kwParam in kwparams_map.values:
                 kwparamList.insert(0, kwParam)
-                kwparams -= 1
+                pparams -= 1
     else:
         for idx in range(kwparams):
             value = self.dataStack.pop()
