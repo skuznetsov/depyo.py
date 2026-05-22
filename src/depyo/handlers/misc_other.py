@@ -1092,15 +1092,14 @@ def handleReturnValue(self):
     if (not self.currentCase
             and self.curBlock.blockType in (ASTBlock.BlockType.If, ASTBlock.BlockType.Else)
             and (self.object.Reader.versionCompare(2, 6) >= 0)):
+        # issue #3: do NOT fold `if cond: return x` into `return cond and x`.
+        # The closing jump for a real if-return is POP_JUMP_IF_FALSE (non-sticky)
+        # and the rewrite drops the `x` return path when x is falsy (e.g. 0, None, "").
+        # Legitimate short-circuit `cond and x` is already handled via JUMP_IF_FALSE_OR_POP
+        # in control_flow_jumps, so keeping the if-block here is always correct.
         prev = self.curBlock
         self.blocks.pop()
         self.curBlock = self.blocks.top()
-        if (isinstance(prev, ASTCondBlock)
-                and len(prev.nodes) == 1
-                and prev.line == value.line):
-            prev = ASTReturn(ASTBinary(prev.condition, value,
-                                       ASTBinary.BinOp.LogicalOr if prev.negative else ASTBinary.BinOp.LogicalAnd))
-
         self.curBlock.append(prev)
 
         next_op = getattr(self.code.Next, 'OpCodeID', None) if self.code.Next is not None else None

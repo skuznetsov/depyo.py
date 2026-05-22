@@ -394,13 +394,17 @@ def decompilePycObject(data: Any) -> None:
                     f.write(rdr.Reader)
             if g_cliArgs.dump:
                 dumped = PycReader.DumpObject(obj)
-                mode = "wb" if isinstance(dumped, (bytes, bytearray)) else "w"
-                with open(filenameBase + ".dump", mode) as f:
+                is_bytes = isinstance(dumped, (bytes, bytearray))
+                mode = "wb" if is_bytes else "w"
+                open_kwargs = {} if is_bytes else {"encoding": "utf-8"}
+                with open(filenameBase + ".dump", mode, **open_kwargs) as f:
                     f.write(dumped)
             if g_cliArgs.asm:
                 asm_src = PycDisassembler.Disassemble(rdr, obj)
-                mode = "wb" if isinstance(asm_src, (bytes, bytearray)) else "w"
-                with open(filenameBase + ".pyasm", mode) as f:
+                is_bytes = isinstance(asm_src, (bytes, bytearray))
+                mode = "wb" if is_bytes else "w"
+                open_kwargs = {} if is_bytes else {"encoding": "utf-8"}
+                with open(filenameBase + ".pyasm", mode, **open_kwargs) as f:
                     f.write(asm_src)
 
         if not pySrc:
@@ -445,7 +449,7 @@ def decompilePycObject(data: Any) -> None:
         if g_cliArgs.sendToStdout:
             sys.stdout.write(pySrc)
         else:
-            with open(filenameBase + "." + g_cliArgs.fileExt, "w") as f:
+            with open(filenameBase + "." + g_cliArgs.fileExt, "w", encoding="utf-8") as f:
                 f.write(pySrc)
 
         secs = (_hrtime_ns() - startTS) / 1_000_000_000
