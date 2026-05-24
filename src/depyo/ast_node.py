@@ -1112,10 +1112,29 @@ class ASTStore(ASTNode):
                 for globalVar in codeObject.Globals:
                     result.add("global " + str(globalVar))
 
-            methodBody = codeObject.SourceCode.codeFragment()
             if inLambda:
-                result.lastLineAppend(methodBody)
+                # issue #12: lambda body must render as an expression. Going
+                # through ASTNodeList.codeFragment would emit "pass" for a single
+                # `return None` (emptyBlock heuristic) and crash on a truly empty
+                # body (3.12/3.13 RETURN_CONST None). Render the single ASTReturn
+                # directly via its inLambda path; fall back to "None".
+                src_list = getattr(codeObject.SourceCode, "list", None) or []
+                stmts = [n for n in src_list if n]
+                if len(stmts) == 1 and isinstance(stmts[0], ASTReturn):
+                    stmts[0].inLambda = True
+                    frag = stmts[0].codeFragment()
+                    body = (str(frag).strip() if frag else "") or "None"
+                    result.lastLineAppend(body)
+                elif len(stmts) > 0:
+                    methodBody = codeObject.SourceCode.codeFragment()
+                    if methodBody and str(methodBody).strip():
+                        result.lastLineAppend(methodBody)
+                    else:
+                        result.lastLineAppend("None")
+                else:
+                    result.lastLineAppend("None")
             else:
+                methodBody = codeObject.SourceCode.codeFragment()
                 bodyHasContent = methodBody and len(str(methodBody).strip())
                 hasGlobals = codeObject.Globals and (getattr(codeObject.Globals, "size", None) or len(codeObject.Globals) > 0)
                 if bodyHasContent:
