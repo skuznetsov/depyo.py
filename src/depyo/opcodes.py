@@ -605,24 +605,55 @@ class OpCodes:
                     elif opCode.Argument < len(self.CodeObject.Names.Value):
                         opCode.Name = str(self.CodeObject.Names.Value[opCode.Argument])
                 elif opCode.HasFree:
-                    # 3.11+ stores cells/frees inside localsplus, so the opcode argument
-                    # is an index into [locals | cells | frees]. Strip the locals prefix
-                    # before looking up into the split CellVars/FreeVars tuples.
                     reader = getattr(self.CodeObject, "Reader", None)
                     isNewLayout = reader is not None and hasattr(reader, "versionCompare") and reader.versionCompare(3, 11) >= 0
-                    varnames = getattr(self.CodeObject, "VarNames", None)
-                    localsLen = len(varnames.Value) if (isNewLayout and varnames and varnames.Value is not None) else 0
-                    freeIdx = opCode.Argument - localsLen
-                    cellvars = getattr(self.CodeObject, "CellVars", None)
-                    freevars = getattr(self.CodeObject, "FreeVars", None)
-                    cellLen = len(cellvars.Value) if (cellvars and cellvars.Value is not None) else 0
-                    freeLen = len(freevars.Value) if (freevars and freevars.Value is not None) else 0
-                    if freeIdx >= 0 and freeIdx < cellLen:
-                        opCode.FreeName = str(self.CodeObject.CellVars.Value[freeIdx])
-                    elif freeIdx >= cellLen and (freeIdx - cellLen) < freeLen:
-                        opCode.FreeName = str(self.CodeObject.FreeVars.Value[freeIdx - cellLen])
+                    varnamesObj = getattr(self.CodeObject, "VarNames", None)
+                    cellvarsObj = getattr(self.CodeObject, "CellVars", None)
+                    freevarsObj = getattr(self.CodeObject, "FreeVars", None)
+                    varnames = varnamesObj.Value if (varnamesObj and varnamesObj.Value is not None) else []
+                    cellvars = cellvarsObj.Value if (cellvarsObj and cellvarsObj.Value is not None) else []
+                    freevars = freevarsObj.Value if (freevarsObj and freevarsObj.Value is not None) else []
+
+                    if isNewLayout:
+                        # 3.11+: localsplusnames is constructed by CPython as the
+                        # ordered slot list where each parameter/local has one slot
+                        # even if it is also captured as a cell ("promoted" cells
+                        # share the parameter slot). The deref opcodes index
+                        # directly into this list:
+                        #
+                        #   localsplusnames = [
+                        #     *varnames,                          # slots 0..N-1
+                        #     *cellvars not already in varnames,  # appended in cellvar order
+                        #     *freevars,                          # last
+                        #   ]
+                        #
+                        # The previous implementation assumed varnames and
+                        # cellvars never overlap and subtracted len(varnames)
+                        # from the oparg, which misnames promoted cells and
+                        # pushes legitimate cell-only entries off the end of the
+                        # table. See depyo.py issue #5.
+                        inVar = {str(v) for v in varnames}
+                        cellOnly = [cv for cv in cellvars if str(cv) not in inVar]
+                        slot = opCode.Argument
+                        if 0 <= slot < len(varnames):
+                            opCode.FreeName = str(varnames[slot])
+                        elif len(varnames) <= slot < len(varnames) + len(cellOnly):
+                            opCode.FreeName = str(cellOnly[slot - len(varnames)])
+                        elif (len(varnames) + len(cellOnly)) <= slot < (len(varnames) + len(cellOnly) + len(freevars)):
+                            opCode.FreeName = str(freevars[slot - len(varnames) - len(cellOnly)])
+                        else:
+                            opCode.FreeName = f"##FREEVAR_{opCode.Argument}##"
                     else:
-                        opCode.FreeName = f"##FREEVAR_{opCode.Argument}##"
+                        # Pre-3.11: deref oparg indexes the concatenated tuple
+                        # [cellvars | freevars]; varnames is a separate table
+                        # addressed by LOAD_FAST / STORE_FAST.
+                        slot = opCode.Argument
+                        if 0 <= slot < len(cellvars):
+                            opCode.FreeName = str(cellvars[slot])
+                        elif len(cellvars) <= slot < len(cellvars) + len(freevars):
+                            opCode.FreeName = str(freevars[slot - len(cellvars)])
+                        else:
+                            opCode.FreeName = f"##FREEVAR_{opCode.Argument}##"
             self.Instructions.append(opCode)
 
     def CanGoNext(self, offset=1):
