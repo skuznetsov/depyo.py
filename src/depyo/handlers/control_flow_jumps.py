@@ -14,6 +14,80 @@ from depyo.ast_node import (
     ASTKeyword,
 )
 from depyo.handlers._util import debug_log, debug_error
+from depyo import opcodes as _RJTOpCodes
+
+
+# 3.11+ inline caches are emitted by the reader as standalone instructions
+# (OpCodes.CACHE / opcode 0) sitting between the real ones. The decompiler
+# doesn't dispatch them, but anything that walks Instructions[] by index
+# needs to skip them or any pattern-match around a "real" prior/next opcode
+# breaks on 3.11+.
+def prevNonCacheIdx(instructions, startIdx, OpCodes):
+    i = startIdx
+    while i >= 0:
+        instr = instructions[i] if i < len(instructions) else None
+        if not instr:
+            return -1
+        if instr.OpCodeID != OpCodes.CACHE:
+            return i
+        i -= 1
+    return -1
+
+
+def nextNonCacheIdx(instructions, startIdx, OpCodes):
+    i = startIdx
+    while i < len(instructions):
+        instr = instructions[i]
+        if not instr:
+            return -1
+        if instr.OpCodeID != OpCodes.CACHE:
+            return i
+        i += 1
+    return -1
+
+
+# Resolve the actual jump target of a conditional/forward jump, mirroring the
+# adjustments processJumpOps applies inline: 3.10+ doubles the argument
+# (BPO-27129), and 3.12+ (plus the explicitly-forward pop-jumps from 3.11)
+# is relative to the next instruction's offset. Several 3.13+ pop-jumps lack
+# the HasJumpRelative/Absolute flags, so OpCode.JumpTarget returns 0 for
+# them — callers must use this helper instead of reading JumpTarget directly.
+def resolveJumpTarget(instr, reader, nextOffset, instructions, instrIdx):
+    if instr is None or reader is None:
+        return 0
+    offs = instr.Argument or 0
+    if reader.versionCompare(3, 10) >= 0:
+        offs *= 2  # BPO-27129
+    OpCodes = _RJTOpCodes.OpCodes
+    relativeOps = {v for v in [
+        OpCodes.JUMP_IF_FALSE_A, OpCodes.JUMP_IF_TRUE_A,
+        OpCodes.POP_JUMP_FORWARD_IF_FALSE_A, OpCodes.POP_JUMP_FORWARD_IF_TRUE_A,
+        OpCodes.POP_JUMP_FORWARD_IF_NONE_A, OpCodes.POP_JUMP_FORWARD_IF_NOT_NONE_A,
+        OpCodes.POP_JUMP_IF_NONE_A, OpCodes.POP_JUMP_IF_NOT_NONE_A,
+        OpCodes.INSTRUMENTED_POP_JUMP_IF_NONE_A, OpCodes.INSTRUMENTED_POP_JUMP_IF_NOT_NONE_A,
+    ] if v is not None}
+    orPopRelativeOn311 = (reader.versionCompare(3, 11) >= 0
+                          and reader.versionCompare(3, 12) < 0
+                          and instr.OpCodeID in (OpCodes.JUMP_IF_FALSE_OR_POP_A,
+                                                 OpCodes.JUMP_IF_TRUE_OR_POP_A))
+    isRelative = (reader.versionCompare(3, 12) >= 0
+                  or instr.OpCodeID in relativeOps
+                  or orPopRelativeOn311)
+    if isRelative:
+        if instructions is not None and isinstance(instrIdx, int) and reader.versionCompare(3, 11) >= 0:
+            nextRealIdx = nextNonCacheIdx(instructions, instrIdx + 1, OpCodes)
+            if nextRealIdx >= 0:
+                base = instructions[nextRealIdx].Offset
+            elif nextOffset is not None:
+                base = nextOffset
+            else:
+                base = instr.Offset + (instr.Size or 2)
+        elif nextOffset is not None:
+            base = nextOffset
+        else:
+            base = instr.Offset + (instr.Size or 2)
+        offs += base
+    return offs
 
 
 def isInsideLoop(blocks):
@@ -45,11 +119,20 @@ def findBackwardJump(code, startIndex, currentOffset, backJumpOpcodes):
 # `if b: pass; if c: pass` (control flow, two separate If blocks).
 def isBoolExprChain(ctx):
     OpCodes = ctx.OpCodes
+    reader = getattr(getattr(ctx, 'object', None), 'Reader', None)
     chainJumpOps = set(v for v in [
         OpCodes.JUMP_IF_FALSE_A,
         OpCodes.JUMP_IF_TRUE_A,
         OpCodes.JUMP_IF_FALSE_OR_POP_A,
         OpCodes.JUMP_IF_TRUE_OR_POP_A,
+        # 3.12+ short-circuit shape uses POP_JUMP_IF_FALSE/TRUE with a COPY 1
+        # prefix. The lookahead accepts these unconditionally — the caller
+        # (tryStartBoolChain) already validates the COPY 1 prefix on the start
+        # instruction, and inner chain jumps will also be COPY-prefixed in any
+        # genuine `a and b and c` expression. `if a and b: pass` (no COPY) is
+        # a separate control-flow shape and never enters this function.
+        OpCodes.POP_JUMP_IF_FALSE_A, OpCodes.POP_JUMP_IF_TRUE_A,
+        OpCodes.POP_JUMP_FORWARD_IF_FALSE_A, OpCodes.POP_JUMP_FORWARD_IF_TRUE_A,
     ] if v is not None)
     valueOps = set(v for v in [
         OpCodes.LOAD_NAME_A, OpCodes.LOAD_FAST_A, OpCodes.LOAD_CONST_A,
@@ -70,6 +153,13 @@ def isBoolExprChain(ctx):
         OpCodes.BINARY_OP_A, OpCodes.BINARY_OP,
         OpCodes.BINARY_MATRIX_MULTIPLY,
         OpCodes.IS_OP_A, OpCodes.CONTAINS_OP_A,
+        # 3.13+ inserts TO_BOOL between COPY 1 and the pop-jump; 3.14 inserts
+        # NOT_TAKEN immediately after the jump. Both are stack-preserving from
+        # the decompiler's view, so they belong with value-level ops here.
+        OpCodes.TO_BOOL, OpCodes.NOT_TAKEN, OpCodes.INSTRUMENTED_NOT_TAKEN_A,
+        # 3.11+ CACHE entries sit interleaved between real opcodes; they
+        # affect nothing semantically but must not break chain detection.
+        OpCodes.CACHE,
     ] if v is not None)
     consumerOps = set(v for v in [
         OpCodes.STORE_NAME_A, OpCodes.STORE_FAST_A, OpCodes.STORE_GLOBAL_A,
@@ -91,7 +181,10 @@ def isBoolExprChain(ctx):
     if startIdx >= len(instructions) or not instructions[startIdx] or instructions[startIdx].OpCodeID not in chainJumpOps:
         return False
 
-    maxTarget = instructions[startIdx].JumpTarget
+    startNext = instructions[startIdx + 1] if startIdx + 1 < len(instructions) else None
+    maxTarget = resolveJumpTarget(instructions[startIdx], reader,
+                                  startNext.Offset if startNext is not None else None,
+                                  instructions, startIdx)
     if not maxTarget or maxTarget <= instructions[startIdx].Offset:
         return False
 
@@ -117,8 +210,12 @@ def isBoolExprChain(ctx):
             return False
         # Extend the chain by further JUMP_IF_* targets
         if instr.OpCodeID in chainJumpOps:
-            if instr.JumpTarget > maxTarget:
-                maxTarget = instr.JumpTarget
+            innerNext = instructions[i + 1] if i + 1 < len(instructions) else None
+            innerTarget = resolveJumpTarget(instr, reader,
+                                            innerNext.Offset if innerNext is not None else None,
+                                            instructions, i)
+            if innerTarget > maxTarget:
+                maxTarget = innerTarget
             i += 1
             continue
         # Only value-level opcodes allowed inside the chain window
@@ -151,26 +248,83 @@ def resolveBoolChainFrames(ctx, atOffset):
 
 def tryStartBoolChain(ctx):
     OpCodes = ctx.OpCodes
-    peekJumps = [v for v in [OpCodes.JUMP_IF_FALSE_A, OpCodes.JUMP_IF_TRUE_A] if v is not None]
-    if ctx.code.Current.OpCodeID not in peekJumps:
-        return False
     if ctx.inMatchPattern:
         return False
     if len(ctx.dataStack) == 0:
         return False
+
+    cur = ctx.code.Current
+    curOp = cur.OpCodeID
+
+    # Three bytecode shapes for short-circuit boolean expressions:
+    #   peek  — Py2.x / early-Py3: JUMP_IF_FALSE/TRUE_A + POP_TOP fall-through.
+    #   orpop — 3.10/3.11: JUMP_IF_FALSE/TRUE_OR_POP_A pops on fall-through itself.
+    #   copy  — 3.12+: LOAD; COPY 1; [TO_BOOL;] POP_JUMP_IF_FALSE/TRUE; [NOT_TAKEN;] POP_TOP; ...
+    peekJumps = [v for v in [OpCodes.JUMP_IF_FALSE_A, OpCodes.JUMP_IF_TRUE_A] if v is not None]
+    orPopJumps = [v for v in [OpCodes.JUMP_IF_FALSE_OR_POP_A, OpCodes.JUMP_IF_TRUE_OR_POP_A] if v is not None]
+    popJumps = [v for v in [
+        OpCodes.POP_JUMP_IF_FALSE_A, OpCodes.POP_JUMP_IF_TRUE_A,
+        OpCodes.POP_JUMP_FORWARD_IF_FALSE_A, OpCodes.POP_JUMP_FORWARD_IF_TRUE_A,
+        OpCodes.INSTRUMENTED_POP_JUMP_IF_FALSE_A, OpCodes.INSTRUMENTED_POP_JUMP_IF_TRUE_A,
+    ] if v is not None]
+
+    reader = getattr(getattr(ctx, 'object', None), 'Reader', None)
+    mode = None
+    if curOp in peekJumps:
+        mode = 'peek'
+    elif curOp in orPopJumps and reader is not None and reader.versionCompare(3, 10) >= 0:
+        # Pre-3.10 _OR_POP is already reconstructed by the existing AND/OR
+        # merge path; intercepting it there causes double-wrapping in 2.7-3.9.
+        mode = 'orpop'
+    elif curOp in popJumps:
+        instructions_p = ctx.code.Instructions or []
+        curIdx_p = ctx.code.CurrentInstructionIndex
+        # 3.11+ wedges CACHE entries between TO_BOOL/COPY and the pop-jump.
+        prevIdx = prevNonCacheIdx(instructions_p, curIdx_p - 1, OpCodes)
+        if prevIdx < 0:
+            return False
+        prev = instructions_p[prevIdx]
+        copyInstr = prev
+        if prev.OpCodeID == OpCodes.TO_BOOL:
+            copyIdx = prevNonCacheIdx(instructions_p, prevIdx - 1, OpCodes)
+            if copyIdx < 0:
+                return False
+            copyInstr = instructions_p[copyIdx]
+        if copyInstr.OpCodeID != OpCodes.COPY_A or copyInstr.Argument != 1:
+            return False
+        if len(ctx.dataStack) < 2:
+            return False
+        mode = 'copy'
+    else:
+        return False
+
     if not isBoolExprChain(ctx):
         return False
 
-    rawTarget = ctx.code.Current.JumpTarget
-    if not rawTarget or rawTarget <= ctx.code.Current.Offset:
+    instructionsAll = ctx.code.Instructions or []
+    curIdxAll = ctx.code.CurrentInstructionIndex
+    if mode == 'peek':
+        rawTarget = cur.JumpTarget
+    else:
+        nxt = ctx.code.Next
+        rawTarget = resolveJumpTarget(cur, reader,
+                                      nxt.Offset if nxt is not None else None,
+                                      instructionsAll, curIdxAll)
+    if not rawTarget or rawTarget <= cur.Offset:
         return False
 
-    isFalseJump = ctx.code.Current.OpCodeID == OpCodes.JUMP_IF_FALSE_A
+    isFalseJump = curOp in (
+        OpCodes.JUMP_IF_FALSE_A,
+        OpCodes.JUMP_IF_FALSE_OR_POP_A,
+        OpCodes.POP_JUMP_IF_FALSE_A,
+        OpCodes.POP_JUMP_FORWARD_IF_FALSE_A,
+        OpCodes.INSTRUMENTED_POP_JUMP_IF_FALSE_A,
+    )
 
     target = rawTarget
     instructions = ctx.code.Instructions or []
     curIdx = ctx.code.CurrentInstructionIndex
-    chainJumpOps = set(v for v in [OpCodes.JUMP_IF_FALSE_A, OpCodes.JUMP_IF_TRUE_A] if v is not None)
+    peekChainOps = set(v for v in [OpCodes.JUMP_IF_FALSE_A, OpCodes.JUMP_IF_TRUE_A] if v is not None)
     popOps = set(v for v in [OpCodes.POP_TOP, OpCodes.POP_TOP_A] if v is not None)
     rawTargetIdx = -1
     for idx, ins in enumerate(instructions):
@@ -180,24 +334,62 @@ def tryStartBoolChain(ctx):
     if (rawTargetIdx > curIdx + 1
             and instructions[rawTargetIdx] is not None
             and instructions[rawTargetIdx].OpCodeID in popOps):
-        j = rawTargetIdx - 1
-        while j > curIdx:
-            instr = instructions[j]
+        i = rawTargetIdx - 1
+        while i > curIdx:
+            instr = instructions[i]
             if not instr:
                 break
-            if instr.OpCodeID in chainJumpOps and instr.JumpTarget >= rawTarget:
+            if mode == 'peek' and instr.OpCodeID in peekChainOps and instr.JumpTarget >= rawTarget:
                 target = instr.Offset
                 break
-            j -= 1
+            if mode == 'copy' and instr.OpCodeID in popJumps:
+                innerNext = instructions[i + 1] if i + 1 < len(instructions) else None
+                innerTarget = resolveJumpTarget(instr, reader,
+                                                innerNext.Offset if innerNext is not None else None,
+                                                instructions, i)
+                if innerTarget < rawTarget:
+                    break
+                j = prevNonCacheIdx(instructions, i - 1, OpCodes)
+                if j < 0:
+                    break
+                if instructions[j].OpCodeID == OpCodes.TO_BOOL:
+                    j = prevNonCacheIdx(instructions, j - 1, OpCodes)
+                    if j < 0:
+                        break
+                if (instructions[j].OpCodeID == OpCodes.COPY_A
+                        and instructions[j].Argument == 1):
+                    target = instructions[j].Offset
+                break
+            i -= 1
 
-    lhs = ctx.dataStack.pop()
+    if mode == 'copy':
+        ctx.dataStack.pop()
+        lhs = ctx.dataStack.pop()
+    else:
+        lhs = ctx.dataStack.pop()
     if not hasattr(ctx, 'boolChainStack') or ctx.boolChainStack is None:
         ctx.boolChainStack = []
     ctx.boolChainStack.append({'target': target, 'op': 'AND' if isFalseJump else 'OR', 'lhs': lhs})
 
-    nxt = ctx.code.Next
-    if nxt is not None and nxt.OpCodeID == OpCodes.POP_TOP:
-        ctx.code.GoNext()
+    if mode in ('peek', 'copy'):
+        # 3.11+ has CACHE entries trailing the pop-jump and the POP_TOP. 3.14
+        # also inserts NOT_TAKEN between them. Advance past whichever sit
+        # between us and the POP_TOP that pops the duplicated value.
+        def advancePast(predicate):
+            instructions_a = ctx.code.Instructions or []
+            targetIdx = nextNonCacheIdx(instructions_a, ctx.code.CurrentInstructionIndex + 1, OpCodes)
+            if targetIdx < 0:
+                return False
+            instr_a = instructions_a[targetIdx]
+            if not predicate(instr_a):
+                return False
+            ctx.code.GoNext(targetIdx - ctx.code.CurrentInstructionIndex)
+            return True
+
+        advancePast(lambda i: i.OpCodeID == OpCodes.NOT_TAKEN
+                              or i.OpCodeID == OpCodes.INSTRUMENTED_NOT_TAKEN_A)
+        advancePast(lambda i: i.OpCodeID == OpCodes.POP_TOP
+                              or i.OpCodeID == OpCodes.POP_TOP_A)
     return True
 
 
