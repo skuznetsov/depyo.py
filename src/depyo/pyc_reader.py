@@ -501,8 +501,13 @@ class PycReader:
                     obj.ClassName = "Py_Long"
                     obj.Value = 0
                 else:
-                    size = 1 + (abs(n) - 1) / PyLong_MARSHAL_RATIO
-                    shorts_in_top_digit = 1 + (abs(n) - 1) % PyLong_MARSHAL_RATIO
+                    # CPython r_PyLong uses C integer division here, which floors.
+                    # `/` is float division, so without floor an even marshal-digit
+                    # count (|n| >= 4) over-runs the digit loop, reads 2 extra
+                    # shorts and desyncs the whole marshal stream (e.g. the
+                    # `1 << 48` constant in uuid.py — depyo.js issue #13).
+                    size = 1 + (abs(n) - 1) // int(PyLong_MARSHAL_RATIO)
+                    shorts_in_top_digit = 1 + (abs(n) - 1) % int(PyLong_MARSHAL_RATIO)
 
                     idx = 0
                     while idx < size - 1:
@@ -527,6 +532,9 @@ class PycReader:
 
                     obj.ClassName = "Py_VeryLong"
                     obj.Value = longValue
+                    # r_long's sign carries the sign of the whole long; the digit
+                    # loop above used abs(n), so record it for rendering.
+                    obj.IsNegative = n < 0
             elif objectType == TypeFloat:
                 obj.ClassName = "Py_Float"
                 obj.Value = float(self.ReadString())

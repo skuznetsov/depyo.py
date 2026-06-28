@@ -168,30 +168,37 @@ class PythonObject:
             return s
 
         if cn == "Py_VeryLong":
-            if self.Value:
-                if len(self.Value) < 8:
-                    # JS Array.toString() joins values with "," (no brackets).
-                    # Python's str(list) adds "[ ]" and ", ". Match JS here so
-                    # pre-3.x long-integer constants render as "0,2" not "[0, 2]".
-                    return ",".join(str(v) for v in self.Value)
-                else:
-                    result = "0x"
-                    skipFirstZeros = True
-                    shortFlag = True
-                    for idx in range(len(self.Value) - 1, -1, -1):
-                        value = self.Value[idx]
-                        value = format(value, "x")
-                        if skipFirstZeros and value == "0":
-                            continue
-                        elif skipFirstZeros and value:
-                            skipFirstZeros = False
-                        if not shortFlag:
-                            value = "0" + value if len(value) < 2 else value
-                        shortFlag = False
-                        result += value
-                    return result
-            else:
+            if not self.Value:
                 return "0"
+            # TYPE_INT64 (legacy, pre-3.4): 8-byte little-endian buffer. Preserve
+            # the original hex rendering to avoid disturbing old fixtures.
+            if isinstance(self.Value, (bytes, bytearray)):
+                result = "0x"
+                skipFirstZeros = True
+                shortFlag = True
+                for idx in range(len(self.Value) - 1, -1, -1):
+                    value = self.Value[idx]
+                    value = format(value, "x")
+                    if skipFirstZeros and value == "0":
+                        continue
+                    elif skipFirstZeros and value:
+                        skipFirstZeros = False
+                    if not shortFlag:
+                        value = "0" + value if len(value) < 2 else value
+                    shortFlag = False
+                    result += value
+                return result
+            # TYPE_LONG: little-endian base-2^30 digits packed by the reader
+            # (PyLong_MARSHAL_RATIO=2 fifteen-bit shorts per slot). Fold them
+            # into one integer so any width renders as a valid decimal literal
+            # (the old code joined the array with commas for <8 digits and
+            # emitted misaligned hex otherwise — depyo.js issue #13).
+            result = 0
+            for idx in range(len(self.Value) - 1, -1, -1):
+                result = (result << 30) + self.Value[idx]
+            if getattr(self, "IsNegative", False):
+                result = -result
+            return str(result)
 
         if cn == "Py_Null":
             return "None"
