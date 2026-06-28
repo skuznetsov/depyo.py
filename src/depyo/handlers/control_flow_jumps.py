@@ -707,9 +707,20 @@ def processJumpOps(self):
                 self.OpCodes.POP_JUMP_IF_NONE_A, self.OpCodes.POP_JUMP_IF_NOT_NONE_A,
                 self.OpCodes.INSTRUMENTED_POP_JUMP_IF_NONE_A, self.OpCodes.INSTRUMENTED_POP_JUMP_IF_NOT_NONE_A,
             )):
-        # Offset is relative in these cases
+        # Offset is relative in these cases. 3.11+ emits CACHE pseudo-instructions
+        # after some jumps; CPython measures the relative target from the next
+        # *real* instruction, so skip CACHE entries when choosing the base.
+        # 3.13/3.14 put a cache after POP_JUMP_IF_*, which otherwise shortens the
+        # if-block by 2 bytes and hoists a single-statement body (raise/return)
+        # out of the block as a `pass` + dangling statement.
         nxt = self.code.Next
-        offs += (nxt.Offset if nxt is not None else 0)
+        base = nxt.Offset if nxt is not None else 0
+        if self.object.Reader.versionCompare(3, 11) >= 0:
+            instrs = self.code.Instructions or []
+            ni = nextNonCacheIdx(instrs, self.code.CurrentInstructionIndex + 1, self.OpCodes)
+            if ni >= 0:
+                base = instrs[ni].Offset
+        offs += base
 
     rawJumpTarget = offs  # target before block end normalization
     offs = self.code.FindEndOfBlock(offs)[0]

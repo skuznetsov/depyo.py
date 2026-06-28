@@ -742,21 +742,15 @@ def handleLoadFastBorrowLoadFastBorrowA(self):
 
 
 def handleLoadCommonConstantA(self):
-    # Python 3.14+ common constants table
-    mapping = {
-        0: lambda: ASTNone(),
-        1: lambda: ASTObject(PythonObject("Py_Bool", False)),
-        2: lambda: ASTObject(PythonObject("Py_Bool", True)),
-        3: lambda: ASTObject(PythonObject("Py_Int", -1)),
-        4: lambda: ASTObject(PythonObject("Py_Int", 0)),
-        5: lambda: ASTObject(PythonObject("Py_Int", 1)),
-        6: lambda: ASTObject(PythonObject("Py_Int", 2)),
-        7: lambda: ASTObject(PythonObject("Py_Int", 3)),
-        8: lambda: ASTObject(PythonObject("Py_Int", 4)),
-        9: lambda: ASTObject(PythonObject("Py_Int", 5)),
-    }
-    maker = mapping.get(self.code.Current.Argument)
-    node = maker() if maker else ASTName(f"__common_const_{self.code.Current.Argument}__")
+    # Python 3.14 LOAD_COMMON_CONSTANT (replaces LOAD_ASSERTION_ERROR). The
+    # common-constants table is exception classes, not values — CPython's
+    # _common_constants is [AssertionError, NotImplementedError]. The previous
+    # None/False/True/int mapping was a wrong guess and made `assert` render
+    # `raise None`.
+    COMMON = ["AssertionError", "NotImplementedError"]
+    arg = self.code.Current.Argument
+    name = COMMON[arg] if 0 <= arg < len(COMMON) else f"__common_const_{arg}__"
+    node = ASTName(name)
     node.line = self.code.Current.LineNo
     self.dataStack.append(node)
 

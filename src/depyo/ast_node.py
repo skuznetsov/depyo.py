@@ -2528,6 +2528,11 @@ def _isTernaryExprNode(node):
         return False
     if isinstance(node, ASTReturn):
         return False
+    # `raise` is a statement, not an expression — `if c: raise X` followed by a
+    # value is a guard clause, never `X if c else value`. Collapsing it produces
+    # invalid/wrong code like `raise ValueError() if not x else x` (3.12-3.14).
+    if isinstance(node, ASTRaise):
+        return False
     return True
 
 
@@ -2576,9 +2581,22 @@ class ASTCondBlock(ASTBlock):
             self._rendering = False
 
     def _codeFragmentImpl(self, result):
-        # This is the assert case
+        # This is the assert case — but ONLY when the single raised exception is
+        # actually AssertionError. `assert X` compiles to `if not X: raise
+        # AssertionError[(...)]`, so without this guard `if not x: raise
+        # ValueError(msg)` collapses into `assert x, msg`, silently changing the
+        # exception type (uuid.py / depyo.js issue #13 follow-up).
+        def _raisesAssertionError(raiseNode):
+            params = getattr(raiseNode, "params", None) or []
+            exc = params[0] if params else None
+            if isinstance(exc, ASTCall):
+                return isinstance(exc.func, ASTName) and str(exc.func.name) == "AssertionError"
+            if isinstance(exc, ASTName):
+                return str(exc.name) == "AssertionError"
+            return False
         if (self.blockType == ASTBlock.BlockType["If"] and self.negative and self.condition
-                and len(self.nodes) == 1 and isinstance(self.nodes[0], ASTRaise)):
+                and len(self.nodes) == 1 and isinstance(self.nodes[0], ASTRaise)
+                and _raisesAssertionError(self.nodes[0])):
             result.lastLineAppend("assert ", False)
             result.lastLineAppend(self.condition.codeFragment())
             if (len(self.nodes) == 1 and isinstance(self.nodes[0], ASTRaise)

@@ -1120,6 +1120,22 @@ def handleReturnConstA(self):
         if needsNewCase:
             beginMatchCaseFromPattern(self, {'reason': 'return'})
 
+    # Close blocks that have ended before processing the return — mirror
+    # handleReturnValue. RETURN_CONST (3.12+) lands at if-block boundaries just
+    # like RETURN_VALUE; without this the trailing `return` of `if c: return a`
+    # gets appended to the still-open if-block instead of the parent, merging
+    # both returns into the body (3.12/3.13).
+    while (self.curBlock.end > 0
+           and self.curBlock.end <= self.code.Current.Offset
+           and self.curBlock.blockType != ASTBlock.BlockType.Main
+           and len(self.blocks) > 1):
+
+        debug_log(f"[handleReturnConstA] Closing ended block {self.curBlock.type_str}({self.curBlock.start}-{self.curBlock.end}) at offset {self.code.Current.Offset}")
+
+        closedBlock = self.blocks.pop()
+        self.curBlock = self.blocks.top()
+        self.curBlock.append(closedBlock)
+
     nextOp = self.code.Next
     if nextOp is not None and nextOp.OpCodeID == self.OpCodes.PUSH_EXC_INFO:
         return
@@ -1187,6 +1203,21 @@ def handleReturnConstA(self):
         # More cases coming - flush current case before next one starts
         if self.currentCase:
             flushCurrentCaseBody(self)
+
+    # Mirror handleReturnValue: a return inside an if/else closes that block so
+    # a following statement (e.g. the else-path return) lands at the parent
+    # level rather than nesting under the if.
+    if (not self.currentCase
+            and self.curBlock.blockType in (ASTBlock.BlockType.If, ASTBlock.BlockType.Else)
+            and (self.object.Reader.versionCompare(2, 6) >= 0)):
+        prev = self.curBlock
+        self.blocks.pop()
+        self.curBlock = self.blocks.top()
+        self.curBlock.append(prev)
+
+        next_op = getattr(self.code.Next, 'OpCodeID', None) if self.code.Next is not None else None
+        if next_op in (self.OpCodes.JUMP_ABSOLUTE_A, self.OpCodes.JUMP_FORWARD_A):
+            self.code.GoNext()
 
 
 def handleSetLinenoA(self):
