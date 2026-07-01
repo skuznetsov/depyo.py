@@ -6,6 +6,19 @@ from depyo.handlers._util import debug_log
 
 
 def handleDupTop(self):
+    # Chained comparison (`a < x < b`): the compiler emits DUP_TOP + ROT_THREE
+    # to share the middle value across the two COMPARE_OPs. Handle it FIRST,
+    # before the match-candidate logic below — on 3.10 the `LOAD x; DUP_TOP`
+    # prefix otherwise registers as a match subject and the whole `if a<x<b:`
+    # is misreconstructed as `match x: case _ if ...`. Treating DUP_TOP+ROT_THREE
+    # as a no-op (skip the ROT and the first short-circuit jump) collapses the
+    # chain into a nested ASTCompare via the normal compare path.
+    nxt = self.code.Next
+    if nxt is not None and nxt.OpCodeID == self.OpCodes.ROT_THREE and self.dataStack.top() is not None:
+        self.skipNextJump = True
+        self.code.GoNext()
+        return
+
     # Track COPY pattern for match detection
     prev = self.code.Prev
     prevOpCode = prev.OpCodeID if prev is not None else None
@@ -212,6 +225,35 @@ def handleSwapA(self):
         })
 
     if depth == 2:
+        # Chained comparison on 3.11+ (`a < x < b`): value-share prefix is
+        # `SWAP 2; COPY 2; COMPARE_OP; <bare POP_JUMP>` (the 3.11+ replacement
+        # for <=3.10's DUP_TOP+ROT_THREE). Treat it as a no-op (skip COPY 2 + arm
+        # skipNextJump) so the chain folds into a nested ASTCompare. Only the
+        # CONDITIONAL form ends the compare with a bare POP_JUMP; the VALUE form
+        # (`y = a<x<b`) inserts `COPY 1` (+ optional TO_BOOL) before the jump and
+        # is already handled by the bool-chain path — firing there drops an
+        # operand, so require the post-compare op to NOT be COPY 1.
+        instrs = self.code.Instructions or []
+        ci = self.code.CurrentInstructionIndex
+        copyI = instrs[ci + 1] if ci + 1 < len(instrs) else None
+        cmpI = instrs[ci + 2] if ci + 2 < len(instrs) else None
+        compareOps = set(v for v in [
+            self.OpCodes.COMPARE_OP_A, self.OpCodes.COMPARE_OP,
+            self.OpCodes.IS_OP_A, self.OpCodes.CONTAINS_OP_A,
+        ] if v is not None)
+        if (copyI is not None and copyI.OpCodeID == self.OpCodes.COPY_A and copyI.Argument == 2
+                and cmpI is not None and cmpI.OpCodeID in compareOps
+                and self.dataStack.top() is not None):
+            k = ci + 3
+            while k < len(instrs) and instrs[k] is not None and instrs[k].OpCodeID == self.OpCodes.CACHE:
+                k += 1
+            afterCmp = instrs[k] if k < len(instrs) else None
+            isValueSticky = (afterCmp is not None and afterCmp.OpCodeID == self.OpCodes.COPY_A
+                             and afterCmp.Argument == 1)
+            if not isValueSticky:
+                self.skipNextJump = True
+                self.code.GoNext()
+                return
         # SWAP 2: swap top two items
         handleRotTwo(self)
     elif depth == 3:

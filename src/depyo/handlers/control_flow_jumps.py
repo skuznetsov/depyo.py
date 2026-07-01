@@ -846,6 +846,7 @@ def processJumpOps(self):
 
         cond_frag = cond.codeFragment() if (cond is not None and callable(getattr(cond, 'codeFragment', None))) else cond
         debug_log(f"[processJumpOps] Set while condition at offset {self.code.Current.Offset}: {cond_name} = {cond_frag}")
+        consumeChainedCompareEpilogue(self, top)
         return
     elif (self.curBlock.size == 0 and self.curBlock.end <= offs
           and self.curBlock.blockType in (ASTBlock.BlockType.If, ASTBlock.BlockType.Elif, ASTBlock.BlockType.While)):
@@ -899,7 +900,33 @@ def processJumpOps(self):
                         and isinstance(lastNode.nodes[0], ASTRaise)
                     )
 
-                    if not priorIsAssertGuard:
+                    # A real elif/else requires the prior if's body NOT to fall
+                    # through into this test: control must leave via a forward
+                    # jump to the merge or a terminator (return/raise). Two
+                    # independent consecutive ifs fall through, and rendering the
+                    # second as elif changes semantics (`if a: x=1` + `if b: y=1`
+                    # -> wrong `if a / elif b`). When the prior body terminates,
+                    # `if` and `elif` compile identically, so elif stays valid.
+                    # Only suppress on a positively-detected fall-through.
+                    terminatorOps = set(v for v in [
+                        self.OpCodes.RETURN_VALUE, self.OpCodes.RETURN_VALUE_A,
+                        self.OpCodes.RETURN_CONST_A, self.OpCodes.RAISE_VARARGS_A,
+                        self.OpCodes.RERAISE, self.OpCodes.RERAISE_A,
+                        self.OpCodes.JUMP_FORWARD_A, self.OpCodes.JUMP_ABSOLUTE_A,
+                        self.OpCodes.JUMP_BACKWARD_A, self.OpCodes.JUMP_BACKWARD_NO_INTERRUPT_A,
+                    ] if v is not None)
+                    priorFallsThrough = False
+                    if lastNode.end > 0:
+                        instrs = self.code.Instructions or []
+                        lastBodyInstr = None
+                        for i in range(len(instrs) - 1, -1, -1):
+                            if instrs[i] and instrs[i].Offset < lastNode.end:
+                                lastBodyInstr = instrs[i]
+                                break
+                        if lastBodyInstr is not None and lastBodyInstr.OpCodeID not in terminatorOps:
+                            priorFallsThrough = True
+
+                    if not priorIsAssertGuard and not priorFallsThrough:
                         shouldBeElif = True
 
                         debug_log(f"ELIF DETECTED: Creating elif at offset {self.code.Current.Offset} (follows {lastNode.type_str} at {lastNode.start})")
@@ -916,6 +943,74 @@ def processJumpOps(self):
 
         self.blocks.append(ifblk)
         self.curBlock = self.blocks.top()
+
+        consumeChainedCompareEpilogue(self, ifblk)
+
+
+# Chained comparison in a conditional (`if a < x < b:`). The condition is
+# reconstructed correctly (a nested ASTCompare — the value-share prefix
+# DUP_TOP+ROT_THREE (<=3.10) / SWAP 2+COPY 2 (3.11+) is treated as a no-op that
+# folds the chain), but between the chain's final short-circuit jump and the
+# real body the compiler emits a cleanup epilogue:
+#
+#     POP_JUMP_IF_FALSE/TRUE  <end>     <- creates this if-block (current instr)
+#     JUMP_FORWARD            <body>    <- all-compares-true path
+#     POP_TOP                           <- pop the duplicated middle value
+#     [JUMP_FORWARD           <end>]    <- skip-body (absent when body terminates)
+#   body: ...
+#
+# Without consuming it the JUMP_FORWARD/POP_TOP leak in as the if-body and the
+# real body is hoisted out. Gated on the nested-ASTCompare chain signature.
+def consumeChainedCompareEpilogue(self, ifblk):
+    reader = getattr(self.object, "Reader", None)
+    if reader is None:
+        return
+    if ifblk.blockType not in (ASTBlock.BlockType.If, ASTBlock.BlockType.Elif,
+                               ASTBlock.BlockType.While):
+        return
+    cond = ifblk.condition
+    if not isinstance(cond, ASTCompare) or not isinstance(cond.left, ASTCompare):
+        return
+
+    instructions = self.code.Instructions or []
+    curIdx = self.code.CurrentInstructionIndex
+    # 3.11+ wedges CACHE after the pop-jump; 3.14 also inserts NOT_TAKEN markers
+    # before/after the JUMP_FORWARD. Skip both (pure no-ops) when scanning.
+    noise = set(v for v in [self.OpCodes.CACHE, self.OpCodes.NOT_TAKEN,
+                            self.OpCodes.INSTRUMENTED_NOT_TAKEN_A] if v is not None)
+
+    def skipNoise(startIdx):
+        i = startIdx
+        while i < len(instructions) and instructions[i] is not None and instructions[i].OpCodeID in noise:
+            i += 1
+        return i if i < len(instructions) else -1
+
+    jfIdx = skipNoise(curIdx + 1)
+    jf = instructions[jfIdx] if jfIdx >= 0 else None
+    popIdx = skipNoise(jfIdx + 1) if jfIdx >= 0 else -1
+    popTop = instructions[popIdx] if popIdx >= 0 else None
+    if jf is None or jf.OpCodeID != self.OpCodes.JUMP_FORWARD_A:
+        return
+    if popTop is None or popTop.OpCodeID not in (self.OpCodes.POP_TOP, self.OpCodes.POP_TOP_A):
+        return
+
+    # JUMP_FORWARD target = next-instruction offset + arg (x2 on 3.10+ per
+    # BPO-27129). JumpTarget omits the doubling, so compute it here.
+    jfArg = jf.Argument or 0
+    if reader.versionCompare(3, 10) >= 0:
+        jfArg *= 2
+    bodyOffset = jf.Offset + (jf.Size or 2) + jfArg
+    bodyIdx = -1
+    for idx, ins in enumerate(instructions):
+        if ins is not None and ins.Offset == bodyOffset:
+            bodyIdx = idx
+            break
+    if bodyIdx <= curIdx:
+        return
+
+    # Leave Current just before the body so the main loop's GoNext lands on it;
+    # the epilogue (JUMP_FORWARD/POP_TOP/[JUMP_FORWARD]) is skipped as machinery.
+    self.code.GoNext(bodyIdx - 1 - curIdx)
 
 
 def handleJumpAbsoluteA(self):

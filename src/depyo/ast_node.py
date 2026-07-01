@@ -2629,21 +2629,13 @@ class ASTCondBlock(ASTBlock):
             result.lastLineAppend(" else ", False)
             result.lastLineAppend((ns.nodes[0].codeFragment() if ns.nodes[0] is not None else None) or "###ERROR###")
             ns.skip = True
-        elif (self.prevSibling is None and
-              self.blockType == ASTBlock.BlockType["If"] and
-              len(self.nodes) == 1 and
-              _isTernaryExprNode(self.nodes[0]) and
-              isinstance(ns, ASTReturn) and
-              self.condition.line == self.nodes[0].line and
-              self.condition.line == next_value_line):
-            result.add((self.nodes[0].codeFragment() if self.nodes[0] is not None else None) or "###ERROR###")
-            result.lastLineAppend(" if", False)
-            result.lastLineAppend(" not" if self.negative else "", False)
-            result.lastLineAppend(" ", False)
-            result.lastLineAppend((self.condition.codeFragment() if self.condition is not None else None) or "True")
-            result.lastLineAppend(" else ", False)
-            result.lastLineAppend((ns.value.codeFragment() if ns.value is not None else None) or "###ERROR###")
-            ns.skip = True
+        # NOTE: a `if cond: <value>` + `return <value>` -> `<value> if cond else
+        # <ret>` reconstruction used to live here, but it was a pure false-positive
+        # generator: it never produced a correct ternary for any fixture, while it
+        # wrongly collapsed `if cond: foo()` (a discarded expression statement) plus
+        # the function-tail `return x` into `foo() if cond else x` (dropping the
+        # return). Real `return X if c else Y` reaches the STORE-context branch
+        # above or compiles to plain if/return, so removing it is zero-regression.
         else:
             header = self.type_str
             if self.blockType == ASTBlock.BlockType["Except"] and self.isExceptStar:
