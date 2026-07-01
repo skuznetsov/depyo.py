@@ -111,6 +111,192 @@ def findBackwardJump(code, startIndex, currentOffset, backJumpOpcodes):
     return None
 
 
+# 3.10-3.13 compile `while C: B` with a DUPLICATED condition:
+#
+#     <C>; POP_JUMP_IF_FALSE exit      # top entry guard (this instruction)
+#   body:
+#     <B>
+#     <C copy>                          # bottom re-check (duplicate of C)
+#     POP_JUMP_IF_TRUE body             # 3.10: conditional loop-back
+#     / POP_JUMP_BACKWARD_IF_TRUE body  # 3.11
+#     / POP_JUMP_IF_FALSE exit; JUMP_BACKWARD body   # 3.12/3.13
+#   exit:
+#
+# The loop-back targets the body, not the condition, and the bottom condition is
+# a verbatim copy of the top, so depyo's back-jump detector either misses it
+# (3.11 conditional back-jump) or leaks the copy as `if C: pass` (3.12/3.13).
+# Recognise the shape: open a While over the top condition, and register the
+# dead [bottom-condition, exit) range so the duplicate + loop-back are skipped.
+def tryStartDuplicatedConditionWhile(self, exitOffset, normalizedEnd):
+    OpCodes = self.OpCodes
+    reader = getattr(getattr(self, 'object', None), 'Reader', None)
+    if reader is None or reader.versionCompare(3, 10) < 0 or reader.versionCompare(3, 14) >= 0:
+        return False
+    instrs = self.code.Instructions or []
+    guardIdx = self.code.CurrentInstructionIndex
+
+    def isNoise(op):
+        return op in (OpCodes.CACHE, OpCodes.NOT_TAKEN, OpCodes.INSTRUMENTED_NOT_TAKEN_A)
+
+    def backN(fromIdx, n):
+        # n-th non-noise index at or before fromIdx (returns idx walking back)
+        i = fromIdx
+        c = 0
+        while i >= 0:
+            if i < len(instrs) and instrs[i] and not isNoise(instrs[i].OpCodeID):
+                c += 1
+                if c == n:
+                    return i
+            i -= 1
+        return -1
+
+    bodyStartIdx = nextNonCacheIdx(instrs, guardIdx + 1, OpCodes)
+    # skip NOT_TAKEN too
+    bIdx = bodyStartIdx
+    while bIdx >= 0 and bIdx < len(instrs) and instrs[bIdx] and isNoise(instrs[bIdx].OpCodeID):
+        bIdx = nextNonCacheIdx(instrs, bIdx + 1, OpCodes)
+    if bIdx < 0:
+        return False
+    bodyStartOffset = instrs[bIdx].Offset
+
+    # A conditional loop-back can test either polarity: `while X` re-tests with
+    # IF_TRUE -> body, `while not X` with IF_FALSE -> body. Both are loop-backs
+    # (they target the body start); the condition-duplication check below is what
+    # guards against misfiring on an unrelated conditional jump.
+    condLoopBack = [v for v in [
+        OpCodes.POP_JUMP_IF_TRUE_A, OpCodes.POP_JUMP_IF_FALSE_A,
+        OpCodes.POP_JUMP_BACKWARD_IF_TRUE_A, OpCodes.POP_JUMP_BACKWARD_IF_FALSE_A,
+        OpCodes.POP_JUMP_FORWARD_IF_TRUE_A, OpCodes.POP_JUMP_FORWARD_IF_FALSE_A,
+        OpCodes.INSTRUMENTED_POP_JUMP_IF_TRUE_A, OpCodes.INSTRUMENTED_POP_JUMP_IF_FALSE_A,
+    ] if v is not None]
+    uncondLoopBack = [v for v in [
+        OpCodes.JUMP_BACKWARD_A, OpCodes.JUMP_BACKWARD_NO_INTERRUPT_A, OpCodes.JUMP_ABSOLUTE_A,
+    ] if v is not None]
+    backwardOps = [v for v in [
+        OpCodes.JUMP_BACKWARD_A, OpCodes.JUMP_BACKWARD_NO_INTERRUPT_A,
+        OpCodes.POP_JUMP_BACKWARD_IF_TRUE_A, OpCodes.POP_JUMP_BACKWARD_IF_FALSE_A,
+    ] if v is not None]
+
+    # Resolve a loop-back jump's target. resolveJumpTarget() only *adds* the
+    # delta, so it cannot resolve the backward jumps CPython uses for the
+    # loop-back (3.11 POP_JUMP_BACKWARD_IF_*, 3.12/3.13 JUMP_BACKWARD). Handle
+    # absolute (3.10 POP_JUMP_IF_TRUE / JUMP_ABSOLUTE) and backward-relative here.
+    def resolveLoopBackTarget(ins, idx):
+        arg = ins.Argument or 0
+        if reader.versionCompare(3, 10) >= 0:
+            arg *= 2  # BPO-27129 wordcode doubling
+        if ins.OpCodeID in backwardOps:
+            nextRealIdx = nextNonCacheIdx(instrs, idx + 1, OpCodes)
+            base = instrs[nextRealIdx].Offset if nextRealIdx >= 0 else (ins.Offset + (ins.Size or 2))
+            return base - arg
+        # 3.10 POP_JUMP_IF_TRUE / JUMP_ABSOLUTE are absolute: target = arg (already *2).
+        return arg
+
+    # Find the loop-back: a (conditional or unconditional) jump inside the body
+    # window whose resolved target is the body start.
+    loopBackIdx = -1
+    loopBackCond = False
+    for i in range(bIdx, len(instrs)):
+        ins = instrs[i]
+        if not ins or ins.Offset >= exitOffset:
+            break
+        isC = ins.OpCodeID in condLoopBack
+        isU = ins.OpCodeID in uncondLoopBack
+        if not isC and not isU:
+            continue
+        tgt = resolveLoopBackTarget(ins, i)
+        if tgt == bodyStartOffset:
+            loopBackIdx = i
+            loopBackCond = isC
+            break
+    if loopBackIdx < 0:
+        return False
+
+    # The bottom condition's final jump is the loop-back itself when it is
+    # conditional, else the non-noise instruction right before the unconditional
+    # JUMP_BACKWARD (a POP_JUMP_IF_FALSE -> exit that mirrors the top guard).
+    consumerIdx = loopBackIdx if loopBackCond else backN(loopBackIdx - 1, 1)
+    if consumerIdx < 0:
+        return False
+
+    # The loop condition is a run of value-producing ops (LOAD/COMPARE/CALL/...)
+    # ending in the guard jump. Value ops naturally delimit the condition:
+    # STORE_*/INPLACE_*/block ops are NOT value ops, so the walk-back stops at the
+    # body/pre-loop boundary and never bleeds into surrounding code. (A byte-match
+    # that ignores this can over-match when pre-loop code shares a suffix with the
+    # body tail, e.g. `i = 0` before a loop ending in `i += 1`.) Compound
+    # conditions (`a and b`) whose top is not folded upstream fall through to the
+    # existing detector; this handles the common single-expression `while`.
+    condValueOps = set(v for v in [
+        OpCodes.LOAD_NAME_A, OpCodes.LOAD_FAST_A, OpCodes.LOAD_CONST_A, OpCodes.LOAD_GLOBAL_A,
+        OpCodes.LOAD_ATTR_A, OpCodes.LOAD_DEREF_A, OpCodes.LOAD_CLASSDEREF_A, OpCodes.LOAD_METHOD_A,
+        OpCodes.LOAD_FAST_CHECK_A, OpCodes.LOAD_FAST_AND_CLEAR_A, OpCodes.LOAD_FAST_LOAD_FAST_A,
+        OpCodes.LOAD_FAST_BORROW_A, OpCodes.LOAD_SMALL_INT_A, OpCodes.LOAD_LOCALS,
+        OpCodes.COMPARE_OP_A, OpCodes.COMPARE_OP, OpCodes.IS_OP_A, OpCodes.CONTAINS_OP_A,
+        OpCodes.BINARY_OP_A, OpCodes.BINARY_OP, OpCodes.BINARY_SUBSCR, OpCodes.BINARY_SUBSCR_A,
+        OpCodes.UNARY_NOT, OpCodes.UNARY_NEGATIVE, OpCodes.UNARY_POSITIVE, OpCodes.UNARY_INVERT,
+        OpCodes.TO_BOOL, OpCodes.DUP_TOP, OpCodes.DUP_TOP_A, OpCodes.ROT_TWO, OpCodes.ROT_THREE,
+        OpCodes.SWAP_A, OpCodes.COPY_A, OpCodes.LOAD_ATTR, OpCodes.CALL_A, OpCodes.CALL_FUNCTION_A,
+        OpCodes.KW_NAMES_A, OpCodes.PUSH_NULL, getattr(OpCodes, 'LOAD_METHOD', None),
+    ] if v is not None)
+    condCount = 0
+    ci = guardIdx - 1
+    while ci >= 0:
+        op = instrs[ci].OpCodeID if (ci < len(instrs) and instrs[ci]) else None
+        if op is None:
+            break
+        if isNoise(op):
+            ci -= 1
+            continue
+        if op not in condValueOps:
+            break
+        condCount += 1
+        ci -= 1
+    if condCount == 0:
+        return False
+    topCondStartIdx = ci + 1
+
+    # The bottom condition is `condCount` value ops ending just before the
+    # consumer. Require it to be a verbatim opcode copy of the top condition so
+    # this never misfires on an unrelated backward jump.
+    bottomCondStartIdx = backN(consumerIdx - 1, condCount)
+    if bottomCondStartIdx < 0 or bottomCondStartIdx <= bIdx:
+        return False
+
+    # Compare the two condition runs opcode-for-opcode (non-noise).
+    def runOps(startIdx, count):
+        ops = []
+        i = startIdx
+        while i < len(instrs) and len(ops) < count:
+            if instrs[i] and not isNoise(instrs[i].OpCodeID):
+                ops.append(instrs[i].OpCodeID)
+            i += 1
+        return ops
+
+    topOps = runOps(topCondStartIdx, condCount)
+    botOps = runOps(bottomCondStartIdx, condCount)
+    if len(topOps) != condCount or len(botOps) != condCount:
+        return False
+    for k in range(condCount):
+        if topOps[k] != botOps[k]:
+            return False
+
+    bottomCondOffset = instrs[bottomCondStartIdx].Offset
+    if not (bottomCondOffset > bodyStartOffset and bottomCondOffset < exitOffset):
+        return False
+
+    # Open the While over the top condition; body is [bodyStart, bottomCond);
+    # the duplicate condition + loop-back [bottomCond, exit) is dead.
+    whileBlk = ASTCondBlock(ASTBlock.BlockType.While, bodyStartOffset, bottomCondOffset, None, False)
+    whileBlk.line = self.code.Current.LineNo
+    self.blocks.append(whileBlk)
+    self.curBlock = whileBlk
+    if getattr(self, 'chainDeadRegions', None) is None:
+        self.chainDeadRegions = []
+    self.chainDeadRegions.append({'from': bottomCondOffset, 'to': exitOffset})
+    return True
+
+
 # Detect a Py2.x (or early-Py3) boolean expression chain rooted at the current
 # JUMP_IF_* instruction. An expression chain converges at a value consumer
 # (STORE_*, RETURN_*, COMPARE_OP, BINARY_*, UNARY_*, CALL_*, POP_JUMP_IF_*,
@@ -425,6 +611,7 @@ def tryStartConditionalExpression(ctx, cond, falseOffset):
     ] if v is not None)
 
     joinInstr = None
+    joinIdx = -1
     for i in range(ctx.code.CurrentInstructionIndex + 1, falseIdx):
         instr = ctx.code.Instructions[i]
         if not instr:
@@ -438,10 +625,42 @@ def tryStartConditionalExpression(ctx, cond, falseOffset):
             target = instr.JumpTarget if instr.JumpTarget is not None else -1
             if target > falseOffset and target <= falseOffset + 50:
                 joinInstr = instr
+                joinIdx = i
                 break
 
     if not joinInstr:
         return False
+
+    # Inside a loop, `if cond: break` compiles to POP_JUMP -> loop-back plus a
+    # JUMP_FORWARD that escapes the loop, which looks exactly like a ternary's
+    # (false-jump, join-jump) pair. A real ternary keeps both targets *inside*
+    # the loop body; if the false path or the join escapes to/past the loop end,
+    # this is break/continue control flow, not a value join.
+    # joinInstr.JumpTarget is not reliable for relative forward jumps on 3.11+
+    # (it omits the cache-adjusted base). Resolve the real join target locally:
+    # JUMP_FORWARD is relative-forward on all versions; JUMP_ABSOLUTE is absolute.
+    _jreader = getattr(getattr(ctx, 'object', None), 'Reader', None)
+    _jarg = joinInstr.Argument or 0
+    if _jreader is not None and _jreader.versionCompare(3, 10) >= 0:
+        _jarg *= 2
+    if joinInstr.OpCodeID == ctx.OpCodes.JUMP_ABSOLUTE_A:
+        resolvedJoin = _jarg
+    else:
+        _instrs = ctx.code.Instructions
+        _j = joinIdx + 1
+        while _j < len(_instrs) and _instrs[_j] and _instrs[_j].OpCodeID == ctx.OpCodes.CACHE:
+            _j += 1
+        _base = (_instrs[_j].Offset if (_j < len(_instrs) and _instrs[_j])
+                 else (joinInstr.Offset + (joinInstr.Size or 2)))
+        resolvedJoin = _base + _jarg
+    _loopTypes = (ASTBlock.BlockType.While, ASTBlock.BlockType.For, ASTBlock.BlockType.AsyncFor)
+    for bi in range(len(ctx.blocks) - 1, -1, -1):
+        b = ctx.blocks[bi]
+        if b.blockType not in _loopTypes:
+            continue
+        if b.end > 0 and (falseOffset >= b.end or resolvedJoin >= b.end):
+            return False
+        break  # only the innermost enclosing loop matters
 
     if not hasattr(ctx, 'pendingConditionalExprs') or ctx.pendingConditionalExprs is None:
         ctx.pendingConditionalExprs = []
@@ -761,13 +980,19 @@ def processJumpOps(self):
     if (not self.inMatchPattern
             and self.code.Current.OpCodeID in condJumpOpcodes
             and not isInsideLoop(self.blocks)):
-        backJump = findBackwardJump(self.code, self.code.CurrentInstructionIndex, self.code.Current.Offset, backJumpOpcodes)
-        if backJump and offs > backJump.Offset:
-            loopStart = backJump.JumpTarget
-            whileBlk = ASTCondBlock(ASTBlock.BlockType.While, loopStart, offs, None, False)
-            whileBlk.line = self.code.Current.LineNo
-            self.blocks.append(whileBlk)
-            self.curBlock = whileBlk
+        # 3.10-3.13 compile `while C: B` as a top entry-guard (`C; POP_JUMP_IF_FALSE
+        # exit`) + body + a DUPLICATED condition + a loop-back to the body start.
+        # Try that shape first; it needs the duplicate bottom condition dropped.
+        dupWhile = tryStartDuplicatedConditionWhile(self, rawJumpTarget, offs)
+        if not dupWhile:
+            backJump = findBackwardJump(self.code, self.code.CurrentInstructionIndex, self.code.Current.Offset, backJumpOpcodes)
+            # Treat as a while-loop only when the body extends past the backward jump target.
+            if backJump and offs > backJump.Offset:
+                loopStart = backJump.JumpTarget
+                whileBlk = ASTCondBlock(ASTBlock.BlockType.While, loopStart, offs, None, False)
+                whileBlk.line = self.code.Current.LineNo
+                self.blocks.append(whileBlk)
+                self.curBlock = whileBlk
 
     isEgMatchCall = (isinstance(cond, ASTCall)
                      and isinstance(cond.func, ASTName)
@@ -1367,6 +1592,31 @@ def processJumpForward(self):
     if captureTrueBranchForConditional(self):
         return
 
+    # A forward jump out of the enclosing loop is a `break`. CPython 3.11+ keeps
+    # breaks as explicit JUMP_FORWARDs to shared post-loop code (unlike 3.10/3.12
+    # which often inline a trailing return); without this they collapse into a
+    # spurious `else` or an empty `if ...: pass` that drops the loop exit. Older
+    # versions still use SETUP_LOOP/BREAK_LOOP and are handled elsewhere.
+    if self.object.Reader.versionCompare(3, 11) >= 0:
+        boffs = self.code.Current.Argument
+        if self.object.Reader.versionCompare(3, 10) >= 0:
+            boffs *= 2
+        nxt = self.code.Next
+        target = (nxt.Offset if nxt is not None else 0) + boffs
+        for bi in range(len(self.blocks) - 1, -1, -1):
+            b = self.blocks[bi]
+            if b.blockType in (ASTBlock.BlockType.While, ASTBlock.BlockType.For,
+                               ASTBlock.BlockType.AsyncFor):
+                # b.end is the loop-back offset; a jump *to* it is normal loop
+                # iteration (or a `continue`), only a jump *past* it (to post-loop
+                # code) is a `break`. Use strict `>` so the try-success path that
+                # targets the loop-back is not mistaken for a break.
+                if b.end > 0 and self.code.Current.Offset < b.end and target > b.end:
+                    if not self.hasTerminatingKeyword(self.curBlock):
+                        self.curBlock.append(ASTKeyword(ASTKeyword.Word.Break))
+                    return
+                break  # only the innermost enclosing loop governs a break
+
     offs = self.code.Current.Argument
     if self.object.Reader.versionCompare(3, 10) >= 0:
         offs *= 2  # 2 bytes per offset as per BPO-27129
@@ -1490,9 +1740,46 @@ def processJumpForward(self):
 
 
 def handleJumpBackwardA(self):
-    # Python 3.11+ JUMP_BACKWARD opcode
+    # Python 3.11+ JUMP_BACKWARD: either a loop's own loop-back (structural; the
+    # infinite/duplicated-condition while detectors dead-region-skip it, and a
+    # for-loop's loop-back arrives with curBlock == the loop itself), or a
+    # `continue` from inside a conditional in the loop body.
     debug_log(f"[JUMP_BACKWARD] at offset {self.code.Current.Offset}, target_delta={self.code.Current.Argument}")
-    # No action needed - loop control is implicit in block structure
+
+    instrs = self.code.Instructions or []
+    idx = self.code.CurrentInstructionIndex
+    arg = (self.code.Current.Argument or 0) * 2  # 3.11+ wordcode (BPO-27129)
+    j = idx + 1
+    while j < len(instrs) and instrs[j] and instrs[j].OpCodeID == self.OpCodes.CACHE:
+        j += 1
+    base = (instrs[j].Offset if (j < len(instrs) and instrs[j])
+            else (self.code.Current.Offset + (self.code.Current.Size or 2)))
+    target = base - arg
+
+    loop = None
+    for bi in range(len(self.blocks) - 1, -1, -1):
+        b = self.blocks[bi]
+        if b.blockType in (ASTBlock.BlockType.While, ASTBlock.BlockType.For, ASTBlock.BlockType.AsyncFor):
+            loop = b
+            break
+    if loop is None:
+        return
+    if self.curBlock.blockType not in (ASTBlock.BlockType.If, ASTBlock.BlockType.Elif, ASTBlock.BlockType.Else):
+        return
+    if self.hasTerminatingKeyword(self.curBlock):
+        return
+
+    # `continue` re-enters the loop: on a duplicated-condition/dup-guard while it
+    # targets the top condition, which sits ABOVE the loop's body start (target <
+    # loop.start); on `while True`/for it targets the loop top itself, in which
+    # case a LATER back-edge to the same target (the true loop-back) must exist —
+    # if this instruction were the farthest back-edge it would BE the loop-back.
+    isContinue = target < loop.start
+    if not isContinue and target == loop.start and callable(getattr(self, 'getBackJumpMap', None)):
+        farthest = self.getBackJumpMap().get(target)
+        isContinue = bool(farthest and farthest['offset'] > self.code.Current.Offset)
+    if isContinue:
+        self.curBlock.append(ASTKeyword(ASTKeyword.Word.Continue))
 
 
 def handleJumpBackwardNoInterruptA(self):

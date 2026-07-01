@@ -6,6 +6,29 @@ tracks the same version numbers and the same fixes as the Node.js original
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.2.10] - 2026-07-01
+
+### Fixed
+- **`while` loops on Python 3.10–3.13** (depyo.js #14): CPython 3.10–3.13 compile
+  `while COND:` with a *duplicated* condition (an entry guard plus a copy of the
+  condition at the loop bottom), and `while True:` with no entry guard at all —
+  neither shape was recognised, so single-condition loops rendered as `if`s with
+  a leaked `if COND: pass`, and `while True:` loops were dropped entirely (their
+  body leaked to the enclosing scope). Now reconstructed:
+  - single-expression conditions — `while x < 100:`, `while x != 0:`,
+    `while not done:`, `while i < len(items):` — across 3.9–3.14;
+  - `while True:` / infinite loops (with `break`, trailing `return`, and nesting)
+    across 3.10–3.13, including 3.11's explicit `JUMP_FORWARD` breaks (previously
+    misread as a ternary or a spurious `else`).
+- **`break` on 3.11+**: a forward jump out of the enclosing loop is now emitted as
+  `break` instead of collapsing into an empty `if …: pass` or a bogus `else`.
+
+### Known issues
+- Compound loop conditions (`while a and b:`, `while a or b:`), `while … : continue`,
+  `while/else`, and chained comparisons inside a `while` on 3.10–3.13 still
+  reconstruct imperfectly — each is a separate reconstruction problem tracked
+  in #14.
+
 ## [1.2.9] - 2026-07-01
 
 ### Fixed

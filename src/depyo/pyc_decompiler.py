@@ -529,6 +529,216 @@ class PycDecompiler:
             self.curBlock = _top(self.blocks)
             self.curBlock.append(top)
 
+    # Resolve the target of an unconditional backward jump (JUMP_ABSOLUTE on
+    # <=3.10, JUMP_BACKWARD/NO_INTERRUPT on 3.11+). resolveJumpTarget-style
+    # helpers only add the delta; backward jumps subtract, so compute here.
+    def computeBackJumpTarget(self, instr, idx):
+        reader = self.object.Reader
+        arg = instr.Argument or 0
+        if reader.versionCompare(3, 10) >= 0:
+            arg *= 2  # BPO-27129 wordcode doubling
+        if instr.OpCodeID == self.OpCodes.JUMP_ABSOLUTE_A:
+            return arg  # absolute (already *2 on 3.10)
+        # JUMP_BACKWARD / JUMP_BACKWARD_NO_INTERRUPT: base = next real offset.
+        instrs = self.code.Instructions or []
+        j = idx + 1
+        while j < len(instrs) and instrs[j] and instrs[j].OpCodeID == self.OpCodes.CACHE:
+            j += 1
+        base = instrs[j].Offset if (j < len(instrs) and instrs[j]) else (instr.Offset + (instr.Size or 2))
+        return base - arg
+
+    # Resolve a jump's target if (and only if) it is a BACKWARD edge; else None.
+    # Covers every loop-back / continue shape used across 3.10-3.13:
+    #   - JUMP_ABSOLUTE (3.10) and pre-3.12 POP_JUMP_IF_TRUE/FALSE are absolute
+    #     (arg*2) and can point backward;
+    #   - JUMP_BACKWARD / JUMP_BACKWARD_NO_INTERRUPT / POP_JUMP_BACKWARD_IF_* are
+    #     backward-relative (base - arg*2).
+    # 3.12+ POP_JUMP_IF_* are forward-relative and never a back-edge, so they are
+    # intentionally excluded.
+    def resolveBackEdgeTarget(self, instr, idx):
+        OpCodes = self.OpCodes
+        reader = self.object.Reader
+        op = instr.OpCodeID
+        arg = instr.Argument or 0
+        if reader.versionCompare(3, 10) >= 0:
+            arg *= 2
+        absoluteOps = [OpCodes.JUMP_ABSOLUTE_A]
+        if reader.versionCompare(3, 12) < 0:
+            absoluteOps.append(OpCodes.POP_JUMP_IF_TRUE_A)
+            absoluteOps.append(OpCodes.POP_JUMP_IF_FALSE_A)
+        backwardRelOps = [v for v in [
+            OpCodes.JUMP_BACKWARD_A, OpCodes.JUMP_BACKWARD_NO_INTERRUPT_A,
+            OpCodes.POP_JUMP_BACKWARD_IF_TRUE_A, OpCodes.POP_JUMP_BACKWARD_IF_FALSE_A,
+        ] if v is not None]
+        if op in absoluteOps:
+            tgt = arg
+        elif op in backwardRelOps:
+            instrs = self.code.Instructions or []
+            j = idx + 1
+            while j < len(instrs) and instrs[j] and instrs[j].OpCodeID == OpCodes.CACHE:
+                j += 1
+            base = instrs[j].Offset if (j < len(instrs) and instrs[j]) else (instr.Offset + (instr.Size or 2))
+            tgt = base - arg
+        else:
+            return None
+        return tgt if tgt < instr.Offset else None  # only backward edges
+
+    # Map each backward-jump target offset -> the FARTHEST backward jump that
+    # lands on it (the true loop-back; earlier ones are `continue`s). Cached per
+    # code reader. Used to recognise `while True:` loops that have no entry guard.
+    def getBackJumpMap(self):
+        cached = getattr(self.code, '_backJumpMap', None)
+        if cached is not None:
+            return cached
+        m = {}
+        instrs = self.code.Instructions or []
+        backOps = [self.OpCodes.JUMP_ABSOLUTE_A, self.OpCodes.JUMP_BACKWARD_A,
+                   self.OpCodes.JUMP_BACKWARD_NO_INTERRUPT_A]
+        for i in range(len(instrs)):
+            ins = instrs[i]
+            if not ins or ins.OpCodeID not in backOps:
+                continue
+            tgt = self.computeBackJumpTarget(ins, i)
+            if tgt >= ins.Offset:
+                continue  # must be backward
+            ex = m.get(tgt)
+            if ex is None or ins.Offset > ex['offset']:
+                m[tgt] = {'offset': ins.Offset, 'instr': ins, 'idx': i}
+        self.code._backJumpMap = m
+        return m
+
+    # Detect a `while True:` (constant-condition / infinite) loop at the current
+    # offset and open a While block for it. CPython emits no entry guard for such
+    # loops: the body is entered by fall-through and only an unconditional
+    # backward jump at the bottom loops back to the top. Conditional `while COND:`
+    # loops (3.10-3.13 duplicated-condition, 3.9 top-tested, 3.14 single) always
+    # open their While at the guard *before* the body, so a loop already starts
+    # here in those cases; and their body-start is immediately preceded by the
+    # entry-guard pop-jump to the loop exit. Both facts are checked to avoid
+    # misfiring. Scoped to 3.10+ (older loop shapes are handled elsewhere).
+    def maybeOpenInfiniteLoop(self):
+        reader = getattr(getattr(self, 'object', None), 'Reader', None)
+        if reader is None or reader.versionCompare(3, 10) < 0:
+            return
+        cur = self.code.Current
+        if not cur:
+            return
+        T = cur.Offset
+        BT = AST.ASTBlock.BlockType
+        loopTypes = (BT.While, BT.For, BT.AsyncFor)
+        # A loop already starts here (conditional while / for) — don't double-open.
+        if any(b.blockType in loopTypes and b.start == T for b in self.blocks):
+            return
+        # A for-loop top is FOR_ITER, not an infinite while.
+        if (cur.OpCodeID == self.OpCodes.FOR_ITER_A
+                or cur.OpCodeID == self.OpCodes.INSTRUMENTED_FOR_ITER_A):
+            return
+
+        back = self.getBackJumpMap().get(T)
+        if not back:
+            return
+        J = back['instr']
+
+        # Reject `continue` targets masquerading as loop tops. A real `while True`
+        # spanning [T, J] is self-contained: nothing after its loop-back J loops
+        # back *into* it. For a conditional `while COND:` the continue targets the
+        # condition top (T) while the true loop-back sits further down and jumps
+        # into the body (an offset in (T, J]); that later back-edge means [T, J]
+        # is only a fragment of a larger loop, so T is not a `while True` top.
+        instrs2 = self.code.Instructions or []
+        for i in range(len(instrs2)):
+            ins = instrs2[i]
+            if not ins or ins.Offset <= J.Offset:
+                continue
+            t2 = self.resolveBackEdgeTarget(ins, i)
+            if t2 is not None and t2 > T and t2 <= J.Offset:
+                return  # back-edge into our body
+
+        # Conditional whiles: the body-start is immediately preceded by the entry
+        # guard (a pop-jump whose target is at/after the loop-back = the exit). If
+        # so, this is a guarded loop handled by the conditional-while path.
+        instrs = self.code.Instructions or []
+        p = self.code.CurrentInstructionIndex - 1
+        while (p >= 0 and instrs[p] and
+               (instrs[p].OpCodeID == self.OpCodes.CACHE or
+                instrs[p].OpCodeID == self.OpCodes.NOT_TAKEN or
+                instrs[p].OpCodeID == self.OpCodes.INSTRUMENTED_NOT_TAKEN_A)):
+            p -= 1
+        prev = instrs[p] if p >= 0 else None
+        if prev and self.isForwardExitGuard(prev, p, J.Offset):
+            return
+
+        # Top-tested `while COND` (3.9/3.14 single-condition shape): the loop-back
+        # targets the CONDITION top T, and the guard `POP_JUMP -> exit` sits just
+        # AFTER the condition — so the entry-guard-before-T check above misses it.
+        # Scan forward from T: if a pop-jump whose target is past the loop-back
+        # (the loop exit) appears BEFORE any body side effect, the condition is
+        # evaluated first — a guarded conditional while, not `while True`. (In
+        # `while True`, the body executes first, so a side effect is seen first;
+        # an early `if c: break` pop-jumps to the loop-back, not past it.)
+        sideEffect = set(v for v in [
+            self.OpCodes.STORE_FAST_A, self.OpCodes.STORE_NAME_A, self.OpCodes.STORE_GLOBAL_A,
+            self.OpCodes.STORE_DEREF_A, self.OpCodes.STORE_ATTR_A, self.OpCodes.STORE_ATTR,
+            self.OpCodes.STORE_SUBSCR, self.OpCodes.STORE_SUBSCR_A,
+            self.OpCodes.RETURN_VALUE, self.OpCodes.RETURN_VALUE_A, self.OpCodes.RETURN_CONST_A,
+            self.OpCodes.RAISE_VARARGS_A, self.OpCodes.YIELD_VALUE, self.OpCodes.YIELD_VALUE_A,
+            self.OpCodes.IMPORT_NAME_A, self.OpCodes.DELETE_FAST_A, self.OpCodes.DELETE_NAME_A,
+            self.OpCodes.PRINT_EXPR, self.OpCodes.LIST_APPEND_A, self.OpCodes.SET_ADD_A,
+            self.OpCodes.MAP_ADD_A,
+        ] if v is not None)
+        guardScanOps = [v for v in [
+            self.OpCodes.POP_JUMP_IF_FALSE_A, self.OpCodes.POP_JUMP_IF_TRUE_A,
+            self.OpCodes.POP_JUMP_FORWARD_IF_FALSE_A, self.OpCodes.POP_JUMP_FORWARD_IF_TRUE_A,
+            self.OpCodes.POP_JUMP_IF_NONE_A, self.OpCodes.POP_JUMP_IF_NOT_NONE_A,
+        ] if v is not None]
+        for i in range(self.code.CurrentInstructionIndex, len(instrs)):
+            ins = instrs[i]
+            if not ins or ins.Offset >= J.Offset:
+                break
+            if ins.OpCodeID in sideEffect:
+                break  # body ran first -> while True
+            if ins.OpCodeID in guardScanOps and self.isForwardExitGuard(ins, i, J.Offset + 1):
+                return  # guard to loop exit before any side effect -> conditional while
+
+        wblk = AST.ASTCondBlock(BT.While, T, J.Offset, None, False)
+        wblk.line = cur.LineNo
+        wblk.init()
+        self.blocks.append(wblk)
+        self.curBlock = wblk
+        # The trailing backward jump is the implicit loop-back; skip it so it is
+        # not processed as a statement after the While closes.
+        if getattr(self, 'chainDeadRegions', None) is None:
+            self.chainDeadRegions = []
+        self.chainDeadRegions.append({'from': J.Offset, 'to': J.Offset + (J.Size or 2)})
+
+    # True if `instr` is a forward conditional pop-jump whose resolved target is
+    # at or past `exitOffset` (i.e. an entry guard that can skip the loop body).
+    def isForwardExitGuard(self, instr, idx, exitOffset):
+        guardOps = [
+            self.OpCodes.POP_JUMP_IF_FALSE_A, self.OpCodes.POP_JUMP_IF_TRUE_A,
+            self.OpCodes.POP_JUMP_FORWARD_IF_FALSE_A, self.OpCodes.POP_JUMP_FORWARD_IF_TRUE_A,
+            self.OpCodes.POP_JUMP_IF_NONE_A, self.OpCodes.POP_JUMP_IF_NOT_NONE_A,
+            self.OpCodes.POP_JUMP_FORWARD_IF_NONE_A, self.OpCodes.POP_JUMP_FORWARD_IF_NOT_NONE_A,
+        ]
+        if instr.OpCodeID not in guardOps:
+            return False
+        reader = self.object.Reader
+        instrs = self.code.Instructions or []
+        arg = instr.Argument or 0
+        if reader.versionCompare(3, 10) >= 0:
+            arg *= 2
+        # Forward pop-jumps: relative on 3.11+ (base = next real offset), else
+        # absolute (arg already *2 on 3.10).
+        if reader.versionCompare(3, 11) >= 0:
+            j = idx + 1
+            while j < len(instrs) and instrs[j] and instrs[j].OpCodeID == self.OpCodes.CACHE:
+                j += 1
+            base = instrs[j].Offset if (j < len(instrs) and instrs[j]) else (instr.Offset + (instr.Size or 2))
+            tgt = base + arg
+        else:
+            tgt = arg
+        return tgt >= exitOffset
+
     def ensureExceptionTableBlocks(self):
         if self.object.Reader.versionCompare(3, 11) < 0:
             return
@@ -800,6 +1010,10 @@ class PycDecompiler:
                         region = next((r for r in regions if r['from'] <= curOffset < r['to']), None)
                         if region is not None and self.code.GetIndexByOffset(region['to']) >= 0:
                             self.code.GoToOffset(region['to'])
+
+                # Open a `while True:` block when we reach an unguarded loop top
+                # (an infinite loop; CPython emits no entry guard for it).
+                self.maybeOpenInfiniteLoop()
 
                 # Open blocks based on 3.11+ exception table (no SETUP_EXCEPT opcodes)
                 self.ensureExceptionTableBlocks()
