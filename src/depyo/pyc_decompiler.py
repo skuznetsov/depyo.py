@@ -788,6 +788,19 @@ class PycDecompiler:
             try:
                 self.code.GoNext()
 
+                # Skip dead chained-compare tail-duplication regions. On 3.10-3.12
+                # CPython copies the block tail into each chain false-exit; the
+                # recognizer (consumeChainedCompareEpilogue) records those dead
+                # [from,to) ranges. Jump over any range the PC lands inside so the
+                # duplicated statement is not re-emitted.
+                regions = getattr(self, "chainDeadRegions", None)
+                if regions:
+                    curOffset = self.code.Current.Offset if self.code.Current is not None else None
+                    if curOffset is not None:
+                        region = next((r for r in regions if r['from'] <= curOffset < r['to']), None)
+                        if region is not None and self.code.GetIndexByOffset(region['to']) >= 0:
+                            self.code.GoToOffset(region['to'])
+
                 # Open blocks based on 3.11+ exception table (no SETUP_EXCEPT opcodes)
                 self.ensureExceptionTableBlocks()
 

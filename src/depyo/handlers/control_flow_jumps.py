@@ -562,6 +562,16 @@ def handleInstrumentedPopJumpIfNotNoneA(self):
 def processJumpOps(self):
     if self.skipNextJump:
         self.skipNextJump = False
+        # skipNextJump is only ever armed by the chained-compare fold, so this
+        # jump is a chain's short-circuit. Record its target: it is where the
+        # compiler duplicated the block tail (POP_TOP + a copy of the body) on
+        # 3.10-3.12. consumeChainedCompareEpilogue uses it to drop that dead
+        # region for inline (raise/return) chain-guard bodies.
+        nxt0 = self.code.Next
+        self.chainSkipTarget = resolveJumpTarget(
+            self.code.Current, getattr(self.object, "Reader", None),
+            nxt0.Offset if nxt0 is not None else None,
+            self.code.Instructions or [], self.code.CurrentInstructionIndex)
         nxt = self.code.Next
         if nxt is not None and nxt.OpCodeID == self.OpCodes.POP_TOP:
             self.code.GoNext()
@@ -985,32 +995,48 @@ def consumeChainedCompareEpilogue(self, ifblk):
             i += 1
         return i if i < len(instructions) else -1
 
+    def isPopTop(ins):
+        return ins is not None and ins.OpCodeID in (self.OpCodes.POP_TOP, self.OpCodes.POP_TOP_A)
+
     jfIdx = skipNoise(curIdx + 1)
     jf = instructions[jfIdx] if jfIdx >= 0 else None
     popIdx = skipNoise(jfIdx + 1) if jfIdx >= 0 else -1
     popTop = instructions[popIdx] if popIdx >= 0 else None
-    if jf is None or jf.OpCodeID != self.OpCodes.JUMP_FORWARD_A:
-        return
-    if popTop is None or popTop.OpCodeID not in (self.OpCodes.POP_TOP, self.OpCodes.POP_TOP_A):
+
+    if jf is not None and jf.OpCodeID == self.OpCodes.JUMP_FORWARD_A and isPopTop(popTop):
+        # Falls-through body shape: `<final jump>; JUMP_FORWARD <body>; POP_TOP`.
+        # JUMP_FORWARD target = next-instruction offset + arg (x2 on 3.10+ per
+        # BPO-27129). JumpTarget omits the doubling, so compute it here.
+        jfArg = jf.Argument or 0
+        if reader.versionCompare(3, 10) >= 0:
+            jfArg *= 2
+        bodyOffset = jf.Offset + (jf.Size or 2) + jfArg
+        bodyIdx = -1
+        for idx, ins in enumerate(instructions):
+            if ins is not None and ins.Offset == bodyOffset:
+                bodyIdx = idx
+                break
+        if bodyIdx <= curIdx:
+            return
+        # Leave Current just before the body so the main loop's GoNext lands on
+        # it; the epilogue (JUMP_FORWARD/POP_TOP/[JUMP_FORWARD]) is skipped.
+        self.code.GoNext(bodyIdx - 1 - curIdx)
         return
 
-    # JUMP_FORWARD target = next-instruction offset + arg (x2 on 3.10+ per
-    # BPO-27129). JumpTarget omits the doubling, so compute it here.
-    jfArg = jf.Argument or 0
-    if reader.versionCompare(3, 10) >= 0:
-        jfArg *= 2
-    bodyOffset = jf.Offset + (jf.Size or 2) + jfArg
-    bodyIdx = -1
-    for idx, ins in enumerate(instructions):
-        if ins is not None and ins.Offset == bodyOffset:
-            bodyIdx = idx
-            break
-    if bodyIdx <= curIdx:
-        return
-
-    # Leave Current just before the body so the main loop's GoNext lands on it;
-    # the epilogue (JUMP_FORWARD/POP_TOP/[JUMP_FORWARD]) is skipped as machinery.
-    self.code.GoNext(bodyIdx - 1 - curIdx)
+    # Inline-terminator body shape (`if not a<x<b: raise` / `... return`): the
+    # body starts right after the final jump with no JUMP_FORWARD, and on
+    # 3.10-3.12 the compiler duplicates the block tail at the first compare's
+    # short-circuit target (chainSkipTarget = a POP_TOP + a copy of the body).
+    # That region is dead in the reconstructed source; record it so the main
+    # loop skips it once the inline body closes this block.
+    dead = getattr(self, "chainSkipTarget", None)
+    if isinstance(dead, int) and self.code.Current.Offset < dead < ifblk.end:
+        deadInstr = next((i for i in instructions if i is not None and i.Offset == dead), None)
+        if isPopTop(deadInstr):
+            if not hasattr(self, "chainDeadRegions") or self.chainDeadRegions is None:
+                self.chainDeadRegions = []
+            self.chainDeadRegions.append({'from': dead, 'to': ifblk.end})
+    self.chainSkipTarget = None
 
 
 def handleJumpAbsoluteA(self):
