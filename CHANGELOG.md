@@ -6,6 +6,64 @@ tracks the same version numbers and the same fixes as the Node.js original
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.3.0] - 2026-07-03
+
+This release jumps from 1.2.10 straight to 1.3.0, folding in the loop fixes that
+the Node.js port carried as an unreleased 1.2.11 plus today's work. The
+loop-reconstruction changes affect decompiled output across Python 3.8–3.14
+broadly enough to warrant a minor bump. Fix numbers reference depyo.js issues,
+shared across both ports.
+
+### Fixed
+- **Compound `while` conditions** (depyo.js #14): `while a and b:` and
+  `while a or b:` are now reconstructed across 3.8–3.14. Previously the top-tested
+  shape (3.8/3.9/3.13/3.14) rendered `while a or b:` as `if not a: while b:`, and
+  the 3.10–3.13 duplicated-condition shape produced the wrong operator, an
+  infinite loop, or `if a: while b:` because the detector only read the first
+  condition group. A header chain-scan now computes the real body start and exit,
+  and each guard folds into the correct `and`/`or` chain by jump-target geometry.
+- **`continue` on 3.8–3.14** (depyo.js #14): `while …: … if c: continue` lost the
+  `continue` on 3.8–3.10 (a JUMP_ABSOLUTE back to the loop top inside an `if` was
+  swallowed, rendering `if c: pass` and hoisting the trailing body out of the
+  loop) and on 3.14 (folded into a bogus `x = x % 2 and x + 2`). Both are
+  reconstructed now, with `if c: pass` at a loop tail correctly kept distinct from
+  a real `continue`.
+- **Conditional `break` in `while True:`** (depyo.js #14): `while True: … if c:
+  break` on 3.11–3.14 compiles the guard as a single conditional jump straight to
+  the loop exit; it rendered as `if not c: pass` and looped forever. Now emitted
+  as `if c: break`.
+- **3.11 chained-compare crash** (depyo.js #14): a chained comparison inside a
+  3.11 `while` hit `POP_JUMP_BACKWARD_IF_TRUE`/`_FALSE`, which had no handler and
+  aborted decompilation (`unsupported opcode`, non-zero exit). Handlers added;
+  output is now valid best-effort Python.
+- **Chained comparison as a `while` header** (depyo.js #14): `while a < x < b:`
+  on 3.10–3.13 compiles as a duplicated-condition loop whose middle guards
+  target a `POP_TOP` cleanup and whose body is entered via `JUMP_FORWARD` —
+  invisible to both dup-while detectors. It rendered as a single-iteration
+  `if a < x < b:` on 3.10/3.11 (semantically wrong) and as a non-idiomatic
+  nested `while 1: … break` on 3.12/3.13. A dedicated detector keyed on the
+  folded chain condition now reconstructs the idiomatic `while a < x < b:`,
+  gated on the bottom re-test being an opcode-for-opcode copy of the header
+  chain.
+- **`while True:` and bottom-tested loops on 3.8/3.9** (depyo.js #14): with no
+  `SETUP_LOOP` and no entry guard, several 3.8/3.9 peephole shapes unrolled the
+  loop into the enclosing scope and dropped `break`s entirely. Now
+  reconstructed: `if c: break` as the last body statement (compiled to a
+  backward conditional jump to the loop top), the same shape at the bottom of
+  top-tested `while COND:`/`for` loops (previously `if c: pass`), mid-body
+  breaks (unconditional loop-back with break evidence), the inverted
+  `if not c: continue` + `break` tail, and `continue` guards whose fall-through
+  is the loop's own bottom test. Async-for, walrus-header, and top-tested
+  shapes are explicitly discriminated — the naive gate-lowering that regressed
+  them before is not used.
+
+### Known issues
+- On 3.8, loops interacting with `try/except` bodies and `async for` blocks
+  (fixtures `03_loop_try_break`, `03_async_from_coroutine`) now keep their
+  loops and `break`s, but the exception/async scaffolding around them is still
+  reconstructed imperfectly — a separate bug family in the 3.8 exception
+  machinery, unchanged by the loop work.
+
 ## [1.2.10] - 2026-07-01
 
 ### Fixed
