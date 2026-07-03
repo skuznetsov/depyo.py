@@ -607,6 +607,172 @@ class PycDecompiler:
         self.code._backJumpMap = m
         return m
 
+    # 3.8/3.9 bottom-tested `while True:`. When `if c: break` is the LAST
+    # statement of a `while True:` body, the peephole rewrites it into a
+    # BACKWARD conditional jump to the loop top + the break's JUMP_ABSOLUTE to
+    # the exit + a dead JUMP_ABSOLUTE loop-back. No entry guard, so the loop is
+    # invisible to the pre-3.10 machinery and the body unrolls. Map each such
+    # shape's loop-top offset T. Cached per code object.
+    def getBottomTestedLoopMap(self):
+        cached = getattr(self.code, '_bottomTestedLoopMap', None)
+        if cached is not None:
+            return cached
+        m = {}
+        reader = getattr(getattr(self, 'object', None), 'Reader', None)
+        if reader is not None and reader.versionCompare(3, 8) >= 0 and reader.versionCompare(3, 10) < 0:
+            instrs = self.code.Instructions or []
+            for i in range(len(instrs)):
+                ins = instrs[i]
+                if not ins:
+                    continue
+                # Kind 'cond': the bottom test itself loops back (if-break last).
+                if ins.OpCodeID in (self.OpCodes.POP_JUMP_IF_FALSE_A, self.OpCodes.POP_JUMP_IF_TRUE_A):
+                    tgt = ins.Argument or 0  # absolute byte offset on <=3.9
+                    if tgt < ins.Offset:  # backward: the bottom test
+                        nxt = instrs[i + 1] if i + 1 < len(instrs) else None
+                        if not nxt or nxt.OpCodeID != self.OpCodes.JUMP_ABSOLUTE_A:
+                            continue
+                        if (nxt.Argument or 0) <= nxt.Offset:
+                            continue  # the break jumps FORWARD to the exit
+                        ex = m.get(tgt)
+                        if ex is None or ins.Offset > ex['jOffset']:
+                            m[tgt] = {'kind': 'cond', 'jOffset': ins.Offset, 'fOffset': nxt.Offset}
+                        continue
+                    # Kind 'condexit': the peephole inverted the bottom test into
+                    # a FORWARD conditional exit sitting directly over the loop-back.
+                    nxt = instrs[i + 1] if i + 1 < len(instrs) else None
+                    if not nxt or nxt.OpCodeID != self.OpCodes.JUMP_ABSOLUTE_A:
+                        continue
+                    T2 = nxt.Argument or 0
+                    if T2 >= nxt.Offset:
+                        continue  # must loop back
+                    if tgt <= nxt.Offset:
+                        continue  # exit must jump past the loop-back
+                    topInstr = next((x for x in instrs if x and x.Offset == T2), None)
+                    if not topInstr or not (ins.LineNo > topInstr.LineNo):
+                        continue
+                    bodyEffect = set(v for v in [
+                        self.OpCodes.STORE_FAST_A, self.OpCodes.STORE_NAME_A,
+                        self.OpCodes.STORE_GLOBAL_A, self.OpCodes.STORE_DEREF_A,
+                        self.OpCodes.STORE_ATTR_A, self.OpCodes.STORE_ATTR,
+                        self.OpCodes.STORE_SUBSCR, self.OpCodes.STORE_SUBSCR_A,
+                        self.OpCodes.POP_TOP, self.OpCodes.POP_TOP_A, self.OpCodes.PRINT_EXPR,
+                    ] if v is not None)
+                    hasBody = False
+                    for k in range(len(instrs)):
+                        bd = instrs[k]
+                        if not bd or bd.Offset < T2:
+                            continue
+                        if bd.Offset >= ins.Offset:
+                            break
+                        if bd.OpCodeID in bodyEffect:
+                            hasBody = True
+                            break
+                    if not hasBody:
+                        continue
+                    ex = m.get(T2)
+                    if ex is None or nxt.Offset > ex['jOffset']:
+                        m[T2] = {'kind': 'condexit', 'jOffset': nxt.Offset,
+                                 'jSize': nxt.Size or 2, 'guardOffset': ins.Offset}
+                    continue
+                # Kind 'uncond': plain unconditional loop-back with break EVIDENCE.
+                if ins.OpCodeID == self.OpCodes.JUMP_ABSOLUTE_A:
+                    tgt = ins.Argument or 0
+                    if tgt >= ins.Offset:
+                        continue
+                    prev = instrs[i - 1] if i - 1 >= 0 else None
+                    skipPrev = set(v for v in [
+                        self.OpCodes.JUMP_ABSOLUTE_A, self.OpCodes.JUMP_FORWARD_A,
+                        self.OpCodes.RETURN_VALUE, self.OpCodes.RETURN_VALUE_A,
+                        self.OpCodes.RAISE_VARARGS_A,
+                    ] if v is not None)
+                    if prev and prev.OpCodeID in skipPrev:
+                        continue
+                    hasBreak = False
+                    for k in range(len(instrs)):
+                        bk = instrs[k]
+                        if not bk or bk.Offset <= tgt:
+                            continue
+                        if bk.Offset >= ins.Offset:
+                            break
+                        if bk.OpCodeID == self.OpCodes.JUMP_ABSOLUTE_A and (bk.Argument or 0) > ins.Offset:
+                            hasBreak = True
+                            break
+                    if not hasBreak:
+                        continue
+                    ex = m.get(tgt)
+                    if ex is None or ins.Offset > ex['jOffset']:
+                        m[tgt] = {'kind': 'uncond', 'jOffset': ins.Offset, 'jSize': ins.Size or 2}
+        self.code._bottomTestedLoopMap = m
+        return m
+
+    def maybeOpenBottomTestedLoop(self):
+        reader = getattr(getattr(self, 'object', None), 'Reader', None)
+        if reader is None or reader.versionCompare(3, 8) < 0 or reader.versionCompare(3, 10) >= 0:
+            return
+        cur = self.code.Current
+        if not cur:
+            return
+        T = cur.Offset
+        entry = self.getBottomTestedLoopMap().get(T)
+        if not entry:
+            return
+        BT = AST.ASTBlock.BlockType
+        if any(b.blockType in (BT.While, BT.For, BT.AsyncFor) and b.start == T for b in self.blocks):
+            return
+        if cur.OpCodeID == self.OpCodes.FOR_ITER_A:
+            return
+
+        instrs = self.code.Instructions or []
+        # A guarded loop's condition contains a pop-jump to the loop EXIT (past
+        # the bottom back-edge). A genuine `while True:` body never does. Any
+        # exit guard in [T, J) means this loop belongs to the conditional-while
+        # machinery. Async-for tops are also kept.
+        asyncMarkers = set(v for v in [
+            getattr(self.OpCodes, 'GET_ANEXT', None), getattr(self.OpCodes, 'GET_AITER', None),
+            getattr(self.OpCodes, 'END_ASYNC_FOR', None),
+        ] if v is not None)
+        i = self.code.CurrentInstructionIndex
+        while i < len(instrs):
+            ins = instrs[i]
+            if not ins or ins.Offset >= entry['jOffset']:
+                break
+            if (ins.OpCodeID in (self.OpCodes.POP_JUMP_IF_FALSE_A, self.OpCodes.POP_JUMP_IF_TRUE_A)
+                    and (ins.Argument or 0) > entry['jOffset']
+                    and ins.Offset != entry.get('guardOffset')):
+                return
+            if ins.OpCodeID in asyncMarkers:
+                return
+            i += 1
+        # Reject fragments: a back-edge from after the bottom test into the body
+        # interior means [T, J] is part of a larger loop.
+        for i in range(len(instrs)):
+            ins = instrs[i]
+            if not ins or ins.Offset <= entry['jOffset']:
+                continue
+            t2 = self.resolveBackEdgeTarget(ins, i)
+            if t2 is not None and t2 > T and t2 <= entry['jOffset']:
+                return
+
+        endOffset = entry['fOffset'] if entry['kind'] == 'cond' else entry['jOffset']
+        wblk = AST.ASTCondBlock(BT.While, T, endOffset, None, False)
+        wblk.line = cur.LineNo
+        wblk.init()
+        self.blocks.append(wblk)
+        self.curBlock = wblk
+        if entry['kind'] in ('uncond', 'condexit'):
+            self.addDeadRegion(entry['jOffset'], entry['jOffset'] + (entry.get('jSize') or 2))
+
+    # Register a [from, to) range the main loop must skip, unless an existing
+    # region already covers its start.
+    def addDeadRegion(self, frm, to):
+        if getattr(self, 'chainDeadRegions', None) is None:
+            self.chainDeadRegions = []
+        for r in self.chainDeadRegions:
+            if frm >= r['from'] and frm < r['to']:
+                return
+        self.chainDeadRegions.append({'from': frm, 'to': to})
+
     # Detect a `while True:` (constant-condition / infinite) loop at the current
     # offset and open a While block for it. CPython emits no entry guard for such
     # loops: the body is entered by fall-through and only an unconditional
@@ -1014,6 +1180,10 @@ class PycDecompiler:
                 # Open a `while True:` block when we reach an unguarded loop top
                 # (an infinite loop; CPython emits no entry guard for it).
                 self.maybeOpenInfiniteLoop()
+
+                # 3.8/3.9 bottom-tested `while True: …; if c: break` (the final
+                # if-break becomes a backward conditional jump; no entry guard).
+                self.maybeOpenBottomTestedLoop()
 
                 # Open blocks based on 3.11+ exception table (no SETUP_EXCEPT opcodes)
                 self.ensureExceptionTableBlocks()
